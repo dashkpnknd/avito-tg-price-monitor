@@ -1412,6 +1412,17 @@ class Monitor:
         # A client price can legitimately remain for an archived or unpublished
         # product. Only autoload rows confirmed active by Avito are checked.
         active_autoload = {row.ad_id: row for row in monitored_rows if row.ad_id and row.ad_id in active}
+        # An active listing outside the current feed has no autoload price to
+        # compare. Keep its ID, title and observed price for later audits.
+        missing_autoload = [active[item_id] for item_id in sorted(set(active) - set(active_autoload))]
+        if missing_autoload:
+            logging.warning(
+                "Skipped %s active listings without an autoload row: project=%s listings=%s",
+                len(missing_autoload),
+                self.config.project_name if self.config else "",
+                json.dumps([(item.item_id, item.title, item.price) for item in missing_autoload],
+                           ensure_ascii=False, separators=(",", ":")),
+            )
         for item in active.values():
             row = active_autoload.get(item.item_id)
             if row is None:
@@ -1585,24 +1596,23 @@ class Monitor:
         # With no confirmed issue, the topic carries the short confirmation.
         # Before the morning window, send it on the first clean transition;
         # afterwards refresh it once per Moscow calendar day.
-        if not due and (previous_signature != "ok" or meta.get("report_format_version") != "2" or daily_refresh):
+        clean_message = "🏪 <b>%s</b>\n\n✅ Среди сопоставленных объявлений подтверждённых расхождений цен нет." % html.escape(self.config.project_name)
+        clean_text_changed = previous_signature == "ok" and cached_report_messages(meta) not in ([], [clean_message])
+        if not due and (previous_signature != "ok" or meta.get("report_format_version") != "2" or daily_refresh or clean_text_changed):
             if previous_message_ids or current.astimezone(timezone(timedelta(hours=3))).hour >= 9:
-                message = "🏪 <b>%s</b>\n\n✅ Всё в порядке, подтверждённых расхождений цен нет." % html.escape(self.config.project_name)
                 active_ids, new_messages = replace_telegram_report(
                     self.config, previous_message_ids,
-                    [message],
+                    [clean_message],
                     () if daily_refresh else cached_report_messages(meta),
                 )
                 if active_ids:
                     meta["report_message_ids"] = [str(message_id) for message_id in active_ids]
-                    meta["report_messages"] = [message]
+                    meta["report_messages"] = [clean_message]
                 meta["report_signature"] = "ok"
                 meta["report_format_version"] = "2"
                 meta["last_digest_at"] = current.isoformat()
                 alerts_sent += new_messages
         elif not due and previous_signature == "ok" and previous_message_ids and not cached_report_messages(meta):
-            meta["report_messages"] = [
-                "🏪 <b>%s</b>\n\n✅ Всё в порядке, подтверждённых расхождений цен нет." % html.escape(self.config.project_name)
-            ]
+            meta["report_messages"] = [clean_message]
         save_state(self.config.state_path, state)
         return alerts_sent, len(resolved_keys)

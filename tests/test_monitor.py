@@ -97,6 +97,28 @@ class MatchingTests(unittest.TestCase):
         self.assertEqual("avito:123", first[0].key)
         self.assertEqual(first[0].key, moved[0].key)
 
+    def test_active_listing_without_feed_row_is_recorded_for_audit(self):
+        active = {"123": AvitoItem("123", "Pixel 11", 90000, "active", "")}
+        with self.assertLogs(level="WARNING") as logs:
+            self.assertEqual([], Monitor(None)._find_issues([], [], active))
+        self.assertIn('listings=[["123","Pixel 11",90000]]', "\n".join(logs.output))
+
+    def test_existing_all_clear_card_is_narrowed_without_waiting_for_morning(self):
+        checked = datetime(2026, 12, 1, 10, tzinfo=timezone.utc)
+        old_text = "🏪 <b>Тестовый проект</b>\n\n✅ Всё в порядке, подтверждённых расхождений цен нет."
+        with TemporaryDirectory() as directory:
+            monitor = Monitor(self.notification_config(directory))
+            save_state(monitor.config.state_path, {"__monitor__": {
+                "report_message_ids": ["42"], "report_messages": [old_text],
+                "report_signature": "ok", "report_format_version": "2",
+                "last_digest_at": checked.isoformat(),
+            }})
+            with patch("app.monitor.now_utc", return_value=checked + timedelta(minutes=5)), patch(
+                "app.monitor.edit_telegram"
+            ) as edited:
+                monitor._notify([])
+            self.assertIn("Среди сопоставленных объявлений", edited.call_args.args[2])
+
     def test_existing_client_row_timer_migrates_to_avito_ad_id(self):
         started = datetime(2026, 11, 22, 9, tzinfo=timezone.utc)
         with TemporaryDirectory() as directory:
@@ -209,7 +231,7 @@ class MatchingTests(unittest.TestCase):
                 deleted.assert_not_called()
                 sent.assert_not_called()
                 self.assertEqual(42, edited.call_args.args[1])
-                self.assertIn("Всё в порядке", edited.call_args.args[2])
+                self.assertIn("Среди сопоставленных объявлений", edited.call_args.args[2])
             self.assertEqual(["42"], load_state(monitor.config.state_path)["__monitor__"]["report_message_ids"])
 
     def test_message_count_can_grow_and_shrink_without_duplicate_cards(self):
@@ -685,7 +707,7 @@ class MatchingTests(unittest.TestCase):
             morning = datetime(2026, 11, 18, 6, tzinfo=timezone.utc)
             with patch("app.monitor.now_utc", return_value=morning), patch("app.monitor.send_telegram", return_value=101) as sent:
                 monitor._notify([])
-                self.assertIn("Всё в порядке", sent.call_args.args[1])
+                self.assertIn("Среди сопоставленных объявлений", sent.call_args.args[1])
             with patch("app.monitor.now_utc", return_value=morning + timedelta(hours=1)), patch("app.monitor.send_telegram") as sent:
                 monitor._notify([])
                 sent.assert_not_called()
