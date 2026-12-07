@@ -9,6 +9,7 @@ bindings are stored in `data/telegram-topics.json` on the same server.
 | 2026-11-13 | APPHUB \| Екатеринбург | Телефоны, Макбуки, Айпады, Часы, Наушники, ПС, Дайсон | 5 hours | 3287 |
 | 2026-11-13 | KingStore Екатеринбург | Телефоны, Макбуки, Айпады, Часы, Наушники, ПС, Дайсон | 5 hours | 3288 |
 | 2026-11-25 | Москва DMstore | Все листы прайса с ценой | 5 hours | 3870 |
+| 2026-12-07 | ReBro \| Оренбург | Телефоны, Макбуки, Айпады, Часы, Наушники, ПС, Дайсон | 5 hours | 4049 |
 
 These projects use the regular hourly scheduler. Avito credentials stay in the
 server registry and are not committed to Git.
