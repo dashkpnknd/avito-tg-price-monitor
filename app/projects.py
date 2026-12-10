@@ -80,11 +80,12 @@ def config_for_project(base: Config, project: Dict[str, object]) -> Config:
         state_path=base.state_path.parent / ("state-%s.json" % identifier),
         mismatch_grace=timedelta(hours=delay_hours),
         notification_repeat=timedelta(hours=repeat_hours),
+        monitor_enabled=True,
     )
 
 
 def all_project_configs(base: Config) -> List[Config]:
-    configs = [base]
+    configs = [base] if base.monitor_enabled else []
     for project in load_projects(base):
         configs.append(config_for_project(base, project))
     return configs

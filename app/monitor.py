@@ -62,6 +62,7 @@ class Config:
     notification_repeat: timedelta
     max_avito_pages: int
     dry_run: bool
+    monitor_enabled: bool = True
 
     @classmethod
     def from_environment(cls) -> "Config":
@@ -126,6 +127,9 @@ class Config:
             )
         client_spreadsheet_ids = tuple(dict.fromkeys(source.spreadsheet_id for source in client_sources))
         autoload_spreadsheet_ids = tuple(dict.fromkeys(source.spreadsheet_id for source in autoload_sources))
+        monitor_enabled = raw.get("monitor_enabled", True)
+        if not isinstance(monitor_enabled, bool):
+            raise MonitorError("config.monitor_enabled must be a boolean")
 
         return cls(
             project_name=str(raw.get("project_name") or "Авито"),
@@ -143,6 +147,7 @@ class Config:
             notification_repeat=timedelta(hours=positive_int("NOTIFICATION_REPEAT_HOURS", 5)),
             max_avito_pages=positive_int("MAX_AVITO_PAGES", 100),
             dry_run=os.getenv("DRY_RUN", "false").lower() == "true",
+            monitor_enabled=monitor_enabled,
         )
 
 

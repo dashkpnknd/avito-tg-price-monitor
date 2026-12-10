@@ -16,3 +16,7 @@ server registry and are not committed to Git.
 
 Йошкар-Ола was removed from the monitor registry on 2026-12-02. Its Telegram
 topic was retained, while the bot's last report was deleted.
+
+LimeStore Гатчина, the original base project, was disabled on 2026-12-10 with
+`monitor_enabled: false` in the server's `config.json`. Registry projects remain
+active; the base project's Telegram topic is retained.

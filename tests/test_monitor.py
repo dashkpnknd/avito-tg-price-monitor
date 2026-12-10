@@ -1,11 +1,12 @@
 import unittest
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from app.admin_bot import spreadsheet_id
-from app.projects import config_for_project
+from app.projects import all_project_configs, config_for_project, save_projects
 from app.monitor import (
     AvitoItem,
     AutoloadRow,
@@ -56,6 +57,19 @@ class MatchingTests(unittest.TestCase):
             max_avito_pages=1,
             dry_run=False,
         )
+
+    def test_disabled_base_project_keeps_registry_projects_running(self):
+        with TemporaryDirectory() as directory:
+            base = replace(self.notification_config(directory), monitor_enabled=False)
+            save_projects(base, [{
+                "name": "Другой город", "client_spreadsheet_id": "client-sheet",
+                "autoload_spreadsheet_id": "autoload-sheet",
+                "avito_client_id": "client", "avito_client_secret": "secret",
+                "delay_hours": 5,
+            }])
+            configs = all_project_configs(base)
+            self.assertEqual(["Другой город"], [config.project_name for config in configs])
+            self.assertTrue(configs[0].monitor_enabled)
 
     @staticmethod
     def notification_issue() -> Issue:
