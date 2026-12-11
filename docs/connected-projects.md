@@ -10,9 +10,19 @@ bindings are stored in `data/telegram-topics.json` on the same server.
 | 2026-11-13 | KingStore Екатеринбург | Телефоны, Макбуки, Айпады, Часы, Наушники, ПС, Дайсон | 5 hours | 3288 |
 | 2026-11-25 | Москва DMstore | Все листы прайса с ценой | 5 hours | 3870 |
 | 2026-12-07 | ReBro \| Оренбург | Телефоны, Макбуки, Айпады, Часы, Наушники, ПС, Дайсон | 5 hours | 4049 |
+| 2026-12-11 | KingStore Иваново | Все листы прайса с ценой | 5 hours | 4117 |
+| 2026-12-11 | MacMore 1 аккаунт | Общий прайс MacMore, отдельная автозагрузка и аккаунт Avito | 5 hours | 4118 |
+| 2026-12-11 | MacMore 2 аккаунт | Общий прайс MacMore, отдельная автозагрузка и аккаунт Avito | 5 hours | 4119 |
+| 2026-12-11 | MacMore 3 аккаунт | Общий прайс MacMore, отдельная автозагрузка и аккаунт Avito | 5 hours | 4120 |
+| 2026-12-11 | MacMore 4 аккаунт | Общий прайс MacMore, отдельная автозагрузка и аккаунт Avito | 5 hours | 4121 |
+| 2026-12-11 | MacMore 5 аккаунт | Общий прайс MacMore, отдельная автозагрузка и аккаунт Avito | 5 hours | 4122 |
+| 2026-12-11 | Мобилакс \| Орел | Все листы прайса с ценой | 5 hours | 4123 |
 
 These projects use the regular hourly scheduler. Avito credentials stay in the
 server registry and are not committed to Git.
+
+Each MacMore account has its own monitor state and Telegram topic, so its
+statistics and reports remain separate despite the shared client price sheet.
 
 Йошкар-Ола was removed from the monitor registry on 2026-12-02. Its Telegram
 topic was retained, while the bot's last report was deleted.
