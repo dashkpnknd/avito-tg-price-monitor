@@ -30,3 +30,9 @@ topic was retained, while the bot's last report was deleted.
 LimeStore Гатчина, the original base project, was disabled on 2026-12-10 with
 `monitor_enabled: false` in the server's `config.json`. Registry projects remain
 active; the base project's Telegram topic is retained.
+
+On 2026-12-15 the Sachkoff store | Омск monitor and its setup sheet were
+switched to the client workbook used by the active price update script.
+The existing project ID, state and Telegram topic were retained. When a
+client changes workbooks, match the autoload workbook in the script's
+Параметры tab and update the client link in both monitor settings.
