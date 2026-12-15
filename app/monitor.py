@@ -1175,22 +1175,34 @@ def edit_telegram(config: Config, message_id: int, text: str) -> None:
     })
 
 
-def issue_example(issue: Issue) -> str:
-    """Show the product and the three prices, without technical field labels."""
-    parameters = issue.autoload.parameters if issue.autoload else issue.product.parameters
-    title = issue.product.title or parameters.get("title", "")
-    if not title:
-        vendor = parameters.get("vendor", "")
-        model = parameters.get("model", "")
-        if vendor and normalized(model).startswith(normalized(vendor)):
+def issue_title(issue: Issue) -> str:
+    """Prefer the listing's structured configuration over a shortened ad title."""
+    row = issue.autoload.parameters if issue.autoload else {}
+
+    def field(name: str) -> str:
+        return (row.get(name, "").strip() or issue.product.parameters.get(name, "").strip())
+
+    model = field("model")
+    vendor = field("vendor")
+    details = [field(name) for name in ("simconfig", "color", "memorysize", "ramsize")]
+    if details[0] and is_unknown(details[0]):
+        details[0] = "SIM не указана"
+    title = issue.product.title or row.get("title", "") or (issue.avito.title if issue.avito else "")
+    if model and not is_unknown(model) and (any(details) or not title):
+        if normalized(model).startswith(normalized(vendor)):
             vendor = ""
-        parts = [vendor, model] + [parameters.get(name, "") for name in ("simconfig", "color", "memorysize", "ramsize")]
-        title = " ".join(part for part in parts if part) or (issue.avito.title if issue.avito else "")
+        title = " ".join(part for part in [vendor, model, *details] if part)
     # Some source Title cells contain the whole ad text after the product name.
     # The first non-empty line is the concise listing title.
     title = next((line.strip() for line in html.unescape(title).splitlines() if line.strip()), "Товар")
     if len(title) > 300:
         title = title[:299].rstrip() + "…"
+    return title
+
+
+def issue_example(issue: Issue) -> str:
+    """Show the product and the three prices, without technical field labels."""
+    title = issue_title(issue)
     lines = ["<b>%s</b>" % html.escape(title)]
     client_price = format_price(issue.product.price) if issue.product.source_name not in {"Автозагрузка", "Авито"} else "не проверена"
     lines.extend((
@@ -1247,6 +1259,7 @@ def issue_signature(issues: Sequence[Issue]) -> str:
     for issue in issues:
         items.append((
             issue.key,
+            issue_title(issue),
             issue.product.price,
             issue.autoload.price if issue.autoload else None,
             issue.avito.price if issue.avito else None,

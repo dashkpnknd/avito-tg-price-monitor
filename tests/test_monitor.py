@@ -703,6 +703,20 @@ class MatchingTests(unittest.TestCase):
         self.assertNotIn("Открыть объявление", message)
         self.assertNotIn("Vendor:", message)
 
+    def test_short_ad_title_does_not_hide_configuration(self):
+        from app.monitor import issue_signature
+        product = Product("16", "Телефоны", 50, {"model": "iPhone 16", "memorysize": "256 ГБ"}, 69990)
+        def listing(color):
+            fields = {"title": "iPhone 16, 256 ГБ\nРеклама", "vendor": "Apple",
+                      "simconfig": "Не знаю", "color": color}
+            row = AutoloadRow("Avito", 312, fields, 69920, "123", "")
+            return Issue("avito:123", product, row, None, ("цена",))
+
+        white = listing("белый")
+        self.assertEqual(issue_example(white).splitlines()[0],
+                         "<b>Apple iPhone 16 SIM не указана белый 256 ГБ</b>")
+        self.assertNotEqual(issue_signature([white]), issue_signature([listing("розовый")]))
+
     def test_noyabrsk_unpriced_listing_is_not_a_price_mismatch(self):
         description = "Samsung Galaxy S25 Ultra, 512 ГБ\n\n✨Нoвый\n💯Оригинальный\nКод поставки: k-8677"
         product = Product("s25", "телефоны", 12, {"title": description}, None)
