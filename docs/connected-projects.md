@@ -36,3 +36,6 @@ switched to the client workbook used by the active price update script.
 The existing project ID, state and Telegram topic were retained. When a
 client changes workbooks, match the autoload workbook in the script's
 Параметры tab and update the client link in both monitor settings.
+
+9:41 Калуга was removed from the monitor registry on 2026-12-16.
+Its Telegram topic and saved state were retained.
