@@ -1227,6 +1227,7 @@ def issue_digests(
     grace: timedelta,
     checked_at: datetime,
     limit: int = 3900,
+    mentions: str = "",
 ) -> List[str]:
     """Return the complete project report, split only at Telegram's hard limit."""
     lines = [
@@ -1238,6 +1239,8 @@ def issue_digests(
             format_duration(grace),
         ),
     ]
+    if mentions:
+        lines.append(mentions)
     heading = "\n".join(lines)
     continuation = "🏪 <b>%s</b> (продолжение)" % html.escape(project_name)
     batches: List[str] = []
@@ -1312,6 +1315,8 @@ def replay_saved_report(config: Config) -> int:
             meta = state.get("__monitor__", {})
             if not isinstance(meta, dict):
                 raise MonitorError("No saved report for %s" % config.project_name)
+            if meta.get("report_signature") == "ok":
+                return 0
             messages = cached_report_messages(meta)
             checked_at = str(meta.get("last_checked_at", ""))
             if not messages or not checked_at:
@@ -1550,7 +1555,13 @@ class Monitor:
 
         alerts_sent = 0
         if due:
+            mentions = " ".join(dict.fromkeys(
+                tag for tag in os.getenv("ALERT_MENTIONS", "").split()
+                if re.fullmatch(r"@[A-Za-z0-9_]{5,32}", tag)
+            ))
             signature = issue_signature([issue for issue, _, _ in due])
+            if mentions:
+                signature += "|" + mentions
             # Manual delivery is useful for a one-off requested check, but a
             # second click immediately afterwards must not duplicate a full
             # multi-message report.
@@ -1576,10 +1587,11 @@ class Monitor:
                     [issue for issue, _, _ in due],
                     self.config.mismatch_grace,
                     current,
+                    mentions=mentions,
                 )
                 active_ids, new_messages = replace_telegram_report(
                     self.config, previous_message_ids, messages,
-                    () if manual_refresh or daily_refresh else cached_report_messages(meta),
+                    () if manual_refresh or daily_refresh or previous_signature == "ok" else cached_report_messages(meta),
                 )
                 if active_ids:
                     meta["report_message_ids"] = [str(message_id) for message_id in active_ids]
@@ -1596,6 +1608,7 @@ class Monitor:
                     [issue for issue, _, _ in due],
                     self.config.mismatch_grace,
                     current,
+                    mentions=mentions,
                 )
             for _, entry, _ in due:
                 entry["notified"] = "true"
@@ -1611,26 +1624,12 @@ class Monitor:
                 resolved_keys.append(key)
             del state[key]
 
-        # With no confirmed issue, the topic carries the short confirmation.
-        # Before the morning window, send it on the first clean transition;
-        # afterwards refresh it once per Moscow calendar day.
-        clean_message = "🏪 <b>%s</b>\n\n✅ Среди сопоставленных объявлений подтверждённых расхождений цен нет." % html.escape(self.config.project_name)
-        clean_text_changed = previous_signature == "ok" and cached_report_messages(meta) not in ([], [clean_message])
-        if not due and (previous_signature != "ok" or meta.get("report_format_version") != "2" or daily_refresh or clean_text_changed):
-            if previous_message_ids or current.astimezone(timezone(timedelta(hours=3))).hour >= 9:
-                active_ids, new_messages = replace_telegram_report(
-                    self.config, previous_message_ids,
-                    [clean_message],
-                    () if daily_refresh else cached_report_messages(meta),
-                )
-                if active_ids:
-                    meta["report_message_ids"] = [str(message_id) for message_id in active_ids]
-                    meta["report_messages"] = [clean_message]
-                meta["report_signature"] = "ok"
-                meta["report_format_version"] = "2"
-                meta["last_digest_at"] = current.isoformat()
-                alerts_sent += new_messages
-        elif not due and previous_signature == "ok" and previous_message_ids and not cached_report_messages(meta):
-            meta["report_messages"] = [clean_message]
+        if not due:
+            # Remove every part silently and forget the old delivery time so
+            # the next confirmed incident always creates a fresh notification.
+            replace_telegram_report(self.config, previous_message_ids, [])
+            for key in ("report_message_ids", "report_message_id", "report_messages", "last_digest_at"):
+                meta.pop(key, None)
+            meta["report_signature"] = "ok"
         save_state(self.config.state_path, state)
         return alerts_sent, len(resolved_keys)

@@ -158,6 +158,8 @@ class AdminBot:
                 except MonitorError:
                     unavailable.append(project_config.project_name)
                     continue
+                if not sent:
+                    continue
                 sent_projects += 1
                 sent_messages += sent
             result = "Восстановлены отчёты: %s проектов, %s сообщений." % (sent_projects, sent_messages)

@@ -87,13 +87,13 @@ class MatchingTests(unittest.TestCase):
                 "app.monitor.send_telegram", return_value=42
             ) as sent:
                 monitor._notify([issue])
-                self.assertIn("подтверждённых расхождений цен нет", sent.call_args.args[1])
+                sent.assert_not_called()
             with patch("app.monitor.now_utc", return_value=started + timedelta(hours=5)), patch(
                 "app.monitor.edit_telegram"
-            ) as edited, patch("app.monitor.send_telegram") as sent:
+            ) as edited, patch("app.monitor.send_telegram", return_value=42) as sent:
                 monitor._notify([issue])
-                edited.assert_called_once()
-                sent.assert_not_called()
+                edited.assert_not_called()
+                sent.assert_called_once()
             with patch("app.monitor.now_utc", return_value=started + timedelta(hours=29)), patch(
                 "app.monitor.send_telegram", return_value=43
             ) as sent, patch("app.monitor.delete_telegram") as deleted:
@@ -117,7 +117,7 @@ class MatchingTests(unittest.TestCase):
             self.assertEqual([], Monitor(None)._find_issues([], [], active))
         self.assertIn('listings=[["123","Pixel 11",90000]]', "\n".join(logs.output))
 
-    def test_existing_all_clear_card_is_narrowed_without_waiting_for_morning(self):
+    def test_existing_all_clear_card_is_removed_without_waiting_for_morning(self):
         checked = datetime(2026, 12, 1, 10, tzinfo=timezone.utc)
         old_text = "🏪 <b>Тестовый проект</b>\n\n✅ Всё в порядке, подтверждённых расхождений цен нет."
         with TemporaryDirectory() as directory:
@@ -128,10 +128,12 @@ class MatchingTests(unittest.TestCase):
                 "last_digest_at": checked.isoformat(),
             }})
             with patch("app.monitor.now_utc", return_value=checked + timedelta(minutes=5)), patch(
-                "app.monitor.edit_telegram"
-            ) as edited:
+                "app.monitor.delete_telegram"
+            ) as deleted, patch("app.monitor.send_telegram") as sent:
+                self.assertEqual(0, replay_saved_report(monitor.config))
                 monitor._notify([])
-            self.assertIn("Среди сопоставленных объявлений", edited.call_args.args[2])
+                deleted.assert_called_once_with(monitor.config, 42)
+                sent.assert_not_called()
 
     def test_existing_client_row_timer_migrates_to_avito_ad_id(self):
         started = datetime(2026, 11, 22, 9, tzinfo=timezone.utc)
@@ -180,7 +182,7 @@ class MatchingTests(unittest.TestCase):
             with patch("app.monitor.now_utc", return_value=checked), patch(
                 "app.monitor.send_telegram", return_value=42
             ):
-                monitor._notify([], force_notify=True)
+                monitor._notify([self.notification_issue()], force_notify=True)
             with patch("app.monitor.now_utc", return_value=checked + timedelta(hours=4)), patch(
                 "app.monitor.send_telegram"
             ) as sent:
@@ -188,7 +190,7 @@ class MatchingTests(unittest.TestCase):
                     replay_saved_report(monitor.config)
                 sent.assert_not_called()
 
-    def test_unconfirmed_issue_keeps_the_all_clear_card(self):
+    def test_transient_issue_stays_silent(self):
         issue = self.notification_issue()
         started = datetime(2026, 10, 1, 9, tzinfo=timezone.utc)
         with TemporaryDirectory() as directory:
@@ -210,7 +212,7 @@ class MatchingTests(unittest.TestCase):
                 sent.assert_not_called()
                 edited.assert_not_called()
             meta = load_state(monitor.config.state_path)["__monitor__"]
-            self.assertEqual(["42"], meta["report_message_ids"])
+            self.assertNotIn("report_message_ids", meta)
             self.assertEqual("ok", meta["report_signature"])
 
     def test_leaves_an_old_report_when_telegram_refuses_deletion(self):
@@ -227,7 +229,7 @@ class MatchingTests(unittest.TestCase):
                 deleted.assert_called_once_with(monitor.config, 42)
             self.assertEqual(["43"], load_state(monitor.config.state_path)["__monitor__"]["report_message_ids"])
 
-    def test_edits_the_card_when_the_issue_is_resolved(self):
+    def test_removes_the_card_when_the_issue_is_resolved(self):
         issue = self.notification_issue()
         started = datetime(2026, 10, 1, 9, tzinfo=timezone.utc)
         with TemporaryDirectory() as directory:
@@ -242,11 +244,10 @@ class MatchingTests(unittest.TestCase):
                 "app.monitor.edit_telegram"
             ) as edited:
                 monitor._notify([])
-                deleted.assert_not_called()
+                deleted.assert_called_once_with(monitor.config, 42)
                 sent.assert_not_called()
-                self.assertEqual(42, edited.call_args.args[1])
-                self.assertIn("Среди сопоставленных объявлений", edited.call_args.args[2])
-            self.assertEqual(["42"], load_state(monitor.config.state_path)["__monitor__"]["report_message_ids"])
+                edited.assert_not_called()
+            self.assertNotIn("report_messages", load_state(monitor.config.state_path)["__monitor__"])
 
     def test_message_count_can_grow_and_shrink_without_duplicate_cards(self):
         with TemporaryDirectory() as directory:
@@ -729,19 +730,27 @@ class MatchingTests(unittest.TestCase):
         self.assertNotIn("Оригинальный", card)
         self.assertNotIn("Код поставки", card)
 
-    def test_clean_result_sends_and_refreshes_morning_status(self):
+    def test_clean_result_stays_silent_even_at_morning_refresh(self):
         with TemporaryDirectory() as directory:
             monitor = Monitor(self.notification_config(directory))
             morning = datetime(2026, 11, 18, 6, tzinfo=timezone.utc)
-            with patch("app.monitor.now_utc", return_value=morning), patch("app.monitor.send_telegram", return_value=101) as sent:
-                monitor._notify([])
-                self.assertIn("Среди сопоставленных объявлений", sent.call_args.args[1])
-            with patch("app.monitor.now_utc", return_value=morning + timedelta(hours=1)), patch("app.monitor.send_telegram") as sent:
-                monitor._notify([])
+            with patch("app.monitor.send_telegram") as sent:
+                for day in (0, 1):
+                    with patch("app.monitor.now_utc", return_value=morning + timedelta(days=day)):
+                        monitor._notify([])
                 sent.assert_not_called()
-            with patch("app.monitor.now_utc", return_value=morning + timedelta(days=1)), patch("app.monitor.send_telegram", return_value=102), patch("app.monitor.delete_telegram") as deleted:
-                monitor._notify([])
-                deleted.assert_called_once_with(monitor.config, 101)
+
+    def test_mentions_only_once_on_a_multipart_alert(self):
+        with TemporaryDirectory() as directory:
+            monitor = Monitor(self.notification_config(directory))
+            with patch.dict("os.environ", {"ALERT_MENTIONS": "@first @second @third"}), patch(
+                "app.monitor.send_telegram", side_effect=range(1, 100)
+            ) as sent:
+                monitor._notify([self.notification_issue()] * 60, force_notify=True)
+                self.assertGreater(sent.call_count, 1)
+                self.assertIn("@first @second @third", sent.call_args_list[0].args[1])
+                for call in sent.call_args_list[1:]:
+                    self.assertNotIn("@first", call.args[1])
 
     def test_skips_a_partial_avito_resource_without_stopping_the_project(self):
         with TemporaryDirectory() as directory:
