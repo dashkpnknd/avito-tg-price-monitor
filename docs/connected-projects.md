@@ -17,6 +17,7 @@ bindings are stored in `data/telegram-topics.json` on the same server.
 | 2026-12-11 | MacMore 4 аккаунт | Общий прайс MacMore, отдельная автозагрузка и аккаунт Avito | 5 hours | 4121 |
 | 2026-12-11 | MacMore 5 аккаунт | Общий прайс MacMore, отдельная автозагрузка и аккаунт Avito | 5 hours | 4122 |
 | 2026-12-11 | Мобилакс \| Орел | Все листы прайса с ценой | 5 hours | 4123 |
+| 2026-12-17 | ЭППЛ Сити | Все листы прайса с ценой | 5 hours | 4390 |
 
 These projects use the regular hourly scheduler. Avito credentials stay in the
 server registry and are not committed to Git.
