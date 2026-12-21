@@ -21,6 +21,7 @@ bindings are stored in `data/telegram-topics.json` on the same server.
 | 2026-12-18 | IPrice \| Орел | Все листы прайса с ценой | 5 hours | 4397 |
 | 2026-12-18 | APPHUB \| Екатеринбург 2 аккаунт | Все листы прайса с ценой | 5 hours | 4398 |
 | 2026-12-18 | KingStore Екатеринбург 2 аккаунт | Все листы прайса с ценой | 5 hours | 4399 |
+| 2026-12-21 | Айпапа Тверь | Все листы прайса с ценой | 5 hours | 4413 |
 
 These projects use the regular hourly scheduler. Avito credentials stay in the
 server registry and are not committed to Git.
