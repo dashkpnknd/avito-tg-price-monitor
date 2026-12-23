@@ -71,6 +71,21 @@ class MatchingTests(unittest.TestCase):
             self.assertEqual(["Другой город"], [config.project_name for config in configs])
             self.assertTrue(configs[0].monitor_enabled)
 
+    def test_retired_sheet_redirect_is_scoped_to_the_exact_feed_pair(self):
+        with TemporaryDirectory() as directory:
+            base = self.notification_config(directory)
+            entry = dict(name="Test", client_spreadsheet_id="old", autoload_spreadsheet_id="feed",
+                         avito_client_id="client", avito_client_secret="secret")
+            original = config_for_project(base, entry)
+            save_state(base.state_path.parent / "retired-client-sheets.json", {"feed": {"old": "new"}})
+            cfg = config_for_project(base, entry)
+            self.assertEqual(cfg.state_path, original.state_path)
+            self.assertEqual(cfg.client_spreadsheet_ids, ("new",))
+            self.assertEqual(cfg.client_sources[0].spreadsheet_id, "new")
+            for key, value, expected in [("autoload_spreadsheet_id", "other", "old"),
+                                         ("client_spreadsheet_id", "future", "future")]:
+                self.assertEqual(config_for_project(base, {**entry, key: value}).client_spreadsheet_ids, (expected,))
+
     @staticmethod
     def notification_issue() -> Issue:
         product = Product("product", "Телефоны (авито)", 2, {"title": "iPhone"}, 100)

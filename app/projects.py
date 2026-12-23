@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
@@ -52,6 +53,15 @@ def config_for_project(base: Config, project: Dict[str, object]) -> Config:
     if not all((name, client_sheet, autoload_sheet, client_id, client_secret)) or delay_hours <= 0 or repeat_hours <= 0:
         raise MonitorError("Project registry contains an incomplete project")
     identifier = str(project.get("id") or project_id(name, client_sheet))
+    # A registry restore must not revive a retired workbook. Keep the
+    # original state key and scope each replacement to one exact feed pair.
+    path = base.state_path.parent / "retired-client-sheets.json"
+    if path.exists():
+        redirects = json.loads(path.read_text(encoding="utf-8"))
+        replacement = redirects.get(autoload_sheet, {}).get(client_sheet)
+        if replacement:
+            logging.warning("Retired client workbook replaced for %s", name)
+            client_sheet = replacement
     client_tab_names = project.get("client_tab_names")
     autoload_tab_names = project.get("autoload_tab_names")
     if client_tab_names is not None and (not isinstance(client_tab_names, list) or not all(isinstance(tab, str) and tab.strip() for tab in client_tab_names)):

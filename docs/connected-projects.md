@@ -44,3 +44,10 @@ client changes workbooks, match the autoload workbook in the script's
 
 9:41 Калуга was removed from the monitor registry on 2026-12-16.
 Its Telegram topic and saved state were retained.
+
+On 2026-12-23 the retired Omsk workbook reproduced all 433 client prices
+from an incorrect report. The optional server file
+`data/retired-client-sheets.json` maps each autoload workbook ID to a
+dictionary of retired client workbook IDs and their verified replacements.
+Only an exact pair redirects. A new client workbook remains selectable,
+and the existing state file and Telegram topic are preserved.
