@@ -175,6 +175,7 @@ class Product:
     row: int
     parameters: Dict[str, str]
     price: Optional[int]
+    missing_price_reason: str = ""
 
     @property
     def title(self) -> str:
@@ -189,6 +190,7 @@ class AutoloadRow:
     price: Optional[int]
     ad_id: Optional[str]
     url: str
+    references_agree: bool = False
 
     @property
     def title(self) -> str:
@@ -379,6 +381,7 @@ def parse_xlsx_workbook(payload: bytes) -> List[Tuple[str, List[List[str]]]]:
             for hyperlink in root.findall("x:hyperlinks/x:hyperlink", namespaces)
         }
         values_by_row: Dict[int, Dict[int, str]] = {}
+        link_columns = set()
         for row in root.findall("x:sheetData/x:row", namespaces):
             row_number = int(row.attrib.get("r", "0") or 0)
             if not row_number:
@@ -399,8 +402,13 @@ def parse_xlsx_workbook(payload: bytes) -> List[Tuple[str, List[List[str]]]]:
                         values[column] = raw[:raw.index(".")]
                     else:
                         values[column] = raw
+                # Documentation hyperlinks on Id, Model, Price etc. must
+                # not replace the displayed header or a product value.
+                if row_number <= 15 and listing_link_header(values[column]):
+                    link_columns.add(column)
+                    continue
                 hyperlink = hyperlinks.get(node.attrib.get("r", ""), "")
-                if hyperlink.startswith(("https://", "http://")):
+                if column in link_columns and hyperlink.startswith(("https://", "http://")):
                     values[column] = hyperlink
         output: List[List[str]] = []
         for row_number in range(max(values_by_row, default=-1) + 1):
@@ -518,11 +526,17 @@ def extract_products(source: SheetSource, rows: Sequence[Sequence[str]], include
             parameters = {name: cell(row, index) for index, name in fields}
             if not any(parameters.values()):
                 continue
-            products.append(Product(product_key(source.name, row_number, parameters), source.name, row_number, parameters, price))
+            reason = ""
+            if price is None and header_name(cell(headers, price_column + 1)) in CLIENT_METADATA_FIELDS:
+                reason = " ".join(cell(row, price_column + 1).split())[:120]
+                if "://" in reason:
+                    reason = ""
+            products.append(Product(product_key(source.name, row_number, parameters), source.name,
+                                    row_number, parameters, price, reason))
     return products
 
 
-def fetch_script_price_products(spreadsheet_id: str, include_unpriced: bool = False) -> List[Product]:
+def fetch_script_price_products(spreadsheet_id: str, include_unpriced: bool = False, shifted=None) -> List[Product]:
     """Read the same price-bearing tabs and tab order as getProductsFromPrice.
 
     The source script scans every tab when its optional sheet name is blank.
@@ -534,7 +548,12 @@ def fetch_script_price_products(spreadsheet_id: str, include_unpriced: bool = Fa
     for name, rows in parse_xlsx_workbook(payload):
         if find_header_row(rows) is None:
             continue
-        products.extend(extract_products(SheetSource(name, spreadsheet_id, name), rows, include_unpriced=include_unpriced))
+        found = extract_products(SheetSource(name, spreadsheet_id, name), rows, include_unpriced=include_unpriced)
+        if shifted is not None and not found:
+            from .price_evidence import shifted_notebooks
+            for key, records in shifted_notebooks(name, rows).items():
+                shifted.setdefault(key, []).extend(records)
+        products.extend(found)
     return products
 
 
@@ -678,6 +697,8 @@ def canonical_title(value: object) -> str:
     title = str(value or "").strip()
     title = re.sub(r"(?:\s+(?:гарантия|рассрочка))+\s*$", "", title, flags=re.IGNORECASE)
     title = re.sub(r"\s+\+\s+", " ", title)
+    title = re.sub(r"(?<![\d.,])\d+\s*(гб|gb|тб|tb)\b",
+                   lambda match: canonical_memory(match.group()), title, flags=re.IGNORECASE)
     return normalized(title)
 
 
@@ -858,28 +879,47 @@ def extract_phone_cash_products(source: SheetSource, rows: Sequence[Sequence[str
     return products
 
 
-def extract_ad_id(headers: Sequence[str], row: Sequence[str]) -> Tuple[Optional[str], str]:
-    fallback_id: Optional[str] = None
-    for index, value in enumerate(headers):
-        name = normalized(value)
-        item = cell(row, index)
-        if not item:
+def listing_link_header(value):
+    name = normalized(value)
+    return "ссылка" in name and ("объявлен" in name or "обьявлен" in name)
+
+
+def listing_number(item):
+    # Numeric identifiers in XLSX can be in scientific notation.
+    from decimal import Decimal, InvalidOperation
+    try:
+        number = Decimal(item)
+        if number.is_finite() and number == number.to_integral_value() and 10000 <= number < 10 ** 20:
+            return str(int(number))
+    except (InvalidOperation, ValueError, OverflowError):
+        pass
+    return None
+
+
+def listing_columns(headers):
+    numbers = {"номеробъявления", "номеробьявления", "объявлениеid", "обьявлениеid", "avitoid"}
+    return [(index, listing_link_header(value)) for index, value in enumerate(headers)
+            if normalized(value) in numbers or listing_link_header(value)]
+
+
+def listing_references(columns, row):
+    number = linked = None
+    url = ""
+    for index, link in columns:
+        value = cell(row, index)
+        if not value:
             continue
-        if "ссылка" in name and ("объявлен" in name or "обьявлен" in name):
-            match = re.search(r"(?:_|/)(\d{5,})(?:[/?#]|$)", item)
+        if link:
+            match = re.search(r"(?:_|/)(\d{5,})(?:[/?#]|$)", value)
             if match:
-                return match.group(1), item
-        if name in {"номеробъявления", "номеробьявления", "объявлениеid", "обьявлениеid", "avitoid"}:
-            # Google XLSX exports numeric IDs in scientific notation. Decimal
-            # converts them without floating-point rounding of identifiers.
-            from decimal import Decimal, InvalidOperation
-            try:
-                number = Decimal(item)
-                if number.is_finite() and number == number.to_integral_value() and 10000 <= number < 10 ** 20:
-                    fallback_id = str(int(number))
-            except (InvalidOperation, ValueError, OverflowError):
-                pass
-    return fallback_id, ""
+                linked, url = match.group(1), value
+        else:
+            number = listing_number(value) or number
+    return linked or number, url, bool(linked and linked == number)
+
+
+def extract_ad_id(headers: Sequence[str], row: Sequence[str]) -> Tuple[Optional[str], str]:
+    return listing_references(listing_columns(headers), row)[:2]
 
 
 def extract_autoload_rows(source: SheetSource, rows: Sequence[Sequence[str]]) -> List[AutoloadRow]:
@@ -899,18 +939,22 @@ def extract_autoload_rows(source: SheetSource, rows: Sequence[Sequence[str]]) ->
         if name not in CLIENT_METADATA_FIELDS
     ]
     result: List[AutoloadRow] = []
+    friendly = rows[header_row - 1] if header_row else []
+    technical_columns = listing_columns(headers)
+    friendly_columns = listing_columns(friendly)
     for row_number, row in enumerate(rows[header_row + 1 :], start=header_row + 2):
         parameters = {name: cell(row, index) for index, name in fields}
         if not any(parameters.values()):
             continue
-        ad_id, url = extract_ad_id(headers, row)
+        ad_id, url, agreed = listing_references(technical_columns, row)
         # Avito exports have a technical header row (Price, avitoid, …) below
         # a friendly Russian row containing "Ссылка на объявление".  Keep the
         # technical row for matching, but use the friendly row to recover the
         # clickable listing link from an XLSX export.
-        if not ad_id and header_row > 0:
-            ad_id, url = extract_ad_id(rows[header_row - 1], row)
-        result.append(AutoloadRow(source.name, row_number, parameters, parse_price(cell(row, price_column)), ad_id, url))
+        if not ad_id and friendly:
+            ad_id, url, agreed = listing_references(friendly_columns, row)
+        result.append(AutoloadRow(source.name, row_number, parameters, parse_price(cell(row, price_column)),
+                                  ad_id, url, agreed))
     return result
 
 
@@ -1530,16 +1574,18 @@ class Monitor:
         self.config = config
         self.verification = None
         self.started_at = None
+        self.shifted = {}
 
     def run_once(self, force_notify: bool = False) -> RunSummary:
         self.started_at = now_utc()
+        self.shifted.clear()
         named_client_sources = [source for source in self.config.client_sources if named_tab_source(source)]
         if named_client_sources:
             client = fetch_named_client_products(named_client_sources, include_unpriced=True)
         else:
             client = []
             for spreadsheet_id in self.config.client_spreadsheet_ids:
-                client.extend(fetch_script_price_products(spreadsheet_id, include_unpriced=True))
+                client.extend(fetch_script_price_products(spreadsheet_id, include_unpriced=True, shifted=self.shifted))
         named_autoload_sources = [source for source in self.config.autoload_sources if named_tab_source(source)]
         if named_autoload_sources:
             autoload = fetch_named_autoload_rows(named_autoload_sources)
@@ -1579,6 +1625,16 @@ class Monitor:
                                        ensure_ascii=False, separators=(",", ":")))
         issues = []
         candidates = product_index(products)
+        if review:
+            for number, old in review.retained.items():
+                matches = matching_client_products(old, candidates(old))
+                prices = {p.price for p in matches}
+                quote = next(iter(prices)) if len(prices) == 1 else None
+                review.observations[number].update(
+                    sheet=old.source_name, row=old.row, retained_price=old.price,
+                    differs=old.price != active[number].price, client_candidate=quote,
+                )
+                review.stats["retained_difference"] += int(old.price != active[number].price)
         unmatched = 0
         unpriced = []
         for number, item in active.items():
@@ -1588,7 +1644,8 @@ class Monitor:
                     review.hold(number, "duplicate_number")
                 continue
             row = group[0]
-            matches = matching_client_products(row, candidates(row))
+            nearby = candidates(row)
+            matches = matching_client_products(row, nearby)
             xml = review.prices.get(number) if review else None
             if matches:
                 product = matches[0]
@@ -1614,6 +1671,20 @@ class Monitor:
                 if product.price is None:
                     review.stats["no_client_price"] += 1
                     review.missing_client.add(number)
+                    reason = category if category in {"ambiguous_price", "unmatched"} else "empty_price"
+                    if reason == "empty_price":
+                        review.stats[reason] += 1
+                    review.client_gaps[number] = {
+                        "reason": reason, "sheet": row.source_name, "row": row.row,
+                        "id": row.parameters.get("id"), "title": item.title[:200],
+                        "client_rows": [[p.source_name, p.row] for p in matches],
+                        "source_reasons": sorted({p.missing_price_reason for p in matches if p.missing_price_reason}),
+                    }
+                    if reason == "unmatched":
+                        from .price_evidence import client_gap
+                        details = client_gap(row, nearby, self.shifted)
+                        review.client_gaps[number].update(details)
+                        review.stats[details["detail"]] += 1
                 if xml != item.price and xml is not None:
                     review.stats["xml_gap"] += 1
             reasons = []
@@ -1677,6 +1748,11 @@ class Monitor:
                 meta.pop("before_drop", None)
             meta["coverage"] = dict(review.stats)
             meta["unverified_numbers"] = review.gaps
+            previous = meta.get("unverified_details", {}) if meta.get("account") == review.account else {}
+            meta["account"] = review.account
+            meta["unverified_details"] = review.track(previous, current.isoformat())
+            meta["recovered_numbers"] = review.recovered
+            meta["missing_client_details"] = review.client_gaps
             meta["missing_client_numbers"] = sorted(review.missing_client)
             meta["xml_status"] = review.xml_status
             meta["last_import"] = review.last_import
