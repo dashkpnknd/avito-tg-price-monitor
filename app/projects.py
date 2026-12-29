@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import re
 from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
@@ -40,6 +41,9 @@ def project_id(name: str, client_spreadsheet_id: str) -> str:
 
 
 def config_for_project(base: Config, project: Dict[str, object]) -> Config:
+    for key in ("name", "client_spreadsheet_id", "autoload_spreadsheet_id", "avito_client_id", "avito_client_secret"):
+        if not isinstance(project.get(key), str) or not project[key].strip():
+            raise MonitorError("Incomplete project registry entry")
     try:
         name = str(project["name"]).strip()
         client_sheet = str(project["client_spreadsheet_id"]).strip()
@@ -53,6 +57,8 @@ def config_for_project(base: Config, project: Dict[str, object]) -> Config:
     if not all((name, client_sheet, autoload_sheet, client_id, client_secret)) or delay_hours <= 0 or repeat_hours <= 0:
         raise MonitorError("Project registry contains an incomplete project")
     identifier = str(project.get("id") or project_id(name, client_sheet))
+    if not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", identifier):
+        raise MonitorError("Invalid project identifier")
     # A registry restore must not revive a retired workbook. Keep the
     # original state key and scope each replacement to one exact feed pair.
     path = base.state_path.parent / "retired-client-sheets.json"
@@ -96,6 +102,13 @@ def config_for_project(base: Config, project: Dict[str, object]) -> Config:
 
 def all_project_configs(base: Config) -> List[Config]:
     configs = [base] if base.monitor_enabled else []
-    for project in load_projects(base):
-        configs.append(config_for_project(base, project))
+    for position, project in enumerate(load_projects(base), 1):
+        try:
+            candidate = config_for_project(base, project)
+            if any(c.state_path == candidate.state_path for c in configs):
+                raise MonitorError("Duplicate project identifier")
+        except (MonitorError, ValueError, OSError, AttributeError, OverflowError):
+            logging.error("Invalid project configuration at position %d", position)
+            continue
+        configs.append(candidate)
     return configs

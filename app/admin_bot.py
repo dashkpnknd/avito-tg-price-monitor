@@ -6,9 +6,8 @@ import os
 import re
 from pathlib import Path
 from typing import Dict, List, Optional
-from urllib.parse import urlencode
 
-from .monitor import Config, MonitorError, http_text, load_state, replay_saved_report, save_state
+from .monitor import Config, MonitorError, telegram_request, load_state, replay_saved_report, save_state
 from .projects import all_project_configs, config_for_project, load_projects, project_id, save_projects
 
 
@@ -33,25 +32,10 @@ class AdminBot:
 
     @property
     def enabled(self) -> bool:
-        return bool(self.admin_ids)
+        return bool(self.admin_ids) and not self.config.dry_run
 
     def _api(self, method: str, payload: Optional[Dict[str, str]] = None) -> Dict[str, object]:
-        body = urlencode(payload or {}).encode() if payload else None
-        try:
-            raw = http_text(
-                "https://api.telegram.org/bot%s/%s" % (self.config.telegram_token, method),
-                method="POST" if body else "GET",
-                data=body,
-                headers={"Content-Type": "application/x-www-form-urlencoded"} if body else None,
-            )
-        except MonitorError as error:
-            # http_text includes its URL in diagnostics; never let a bot token
-            # travel further into container logs.
-            raise MonitorError(str(error).replace(self.config.telegram_token, "<redacted>")) from error
-        response = json.loads(raw)
-        if not response.get("ok"):
-            raise MonitorError("Telegram admin interface request was rejected")
-        return response
+        return {"ok": True, "result": telegram_request(self.config, method, payload or {})}
 
     def _sessions(self) -> Dict[str, Dict[str, object]]:
         state = load_state(self.sessions_path)

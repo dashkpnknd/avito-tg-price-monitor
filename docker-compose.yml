@@ -2,6 +2,11 @@ services:
   avito-price-monitor:
     build: .
     restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
     env_file: .env
     volumes:
       - ./config.json:/app/config.json:ro

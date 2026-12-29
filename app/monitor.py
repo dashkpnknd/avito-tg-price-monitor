@@ -1,23 +1,27 @@
 from __future__ import annotations
 
 import csv
+from collections import defaultdict
 import fcntl
 import hashlib
 import html
 import io
 import json
 import logging
+import math
+from http.client import HTTPException
 import os
 import re
 import tempfile
 import time
+import threading
 import unicodedata
 import zipfile
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
-from urllib.error import HTTPError, URLError
+from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
@@ -120,7 +124,7 @@ class Config:
         # The client workbook also contains source and operational tabs.  Only
         # the prepared Avito-template tabs are a part of this monitor.
         invalid_client_sources = [source.name for source in client_sources if "(авито)" not in source.name.lower()]
-        if invalid_client_sources:
+        if not client_spreadsheet_id and invalid_client_sources:
             raise MonitorError(
                 "Each client source must be an Avito template tab marked '(авито)': %s"
                 % ", ".join(invalid_client_sources)
@@ -209,6 +213,7 @@ class Issue:
     reasons: Tuple[str, ...]
     match_note: str = ""
     match_category: str = "price_mismatch"
+    xml_price: Optional[int] = None
 
     def message(self, elapsed: timedelta) -> str:
         expected = format_price(self.product.price) if self.product.price is not None else "нет текущей цены"
@@ -245,32 +250,60 @@ class RunSummary:
     resolved_sent: int
 
 
-def http_text(url: str, method: str = "GET", data: Optional[bytes] = None, headers: Optional[Dict[str, str]] = None) -> str:
-    request = Request(url, data=data, headers=headers or {}, method=method)
+class RequestError(MonitorError):
+    """Only allowlisted status data may reach logs, never the URL or response."""
+
+    def __init__(self, status=0, retry_after=0, kind=""):
+        self.status = status
+        self.retry_after = retry_after
+        self.kind = kind
+        message = "HTTP %s" % status if status else "Network error"
+        if retry_after:
+            message += " Retry-After: %s" % retry_after
+        super().__init__(message)
+
+
+def request_bytes(request, timeout, opener):
     try:
-        with urlopen(request, timeout=30) as response:
-            return response.read().decode("utf-8")
+        with opener(request, timeout=timeout) as response:
+            return response.read()
     except HTTPError as error:
-        body = error.read().decode("utf-8", errors="replace")[:500]
-        retry_after = error.headers.get("Retry-After", "") if error.headers else ""
-        retry_hint = " Retry-After: %s" % retry_after if str(retry_after).isdigit() else ""
-        raise MonitorError("HTTP %s for %s: %s%s" % (error.code, url, body, retry_hint)) from error
-    except URLError as error:
-        raise MonitorError("Network error for %s: %s" % (url, error.reason)) from error
-    except TimeoutError as error:
-        raise MonitorError("Network error for %s: %s" % (url, error)) from error
+        retry = (error.headers or {}).get("Retry-After", "")
+        retry = int(retry) if str(retry).isdigit() else 0
+        kind = ""
+        if request.host == "api.telegram.org":
+            try:
+                payload = json.loads(error.read(4096))
+                retry = int(payload.get("parameters", {}).get("retry_after", retry))
+                description = str(payload.get("description", "")).lower()
+                for code, pattern in (
+                    ("unchanged", "message is not modified"),
+                    ("gone", "message to edit not found"),
+                    ("gone", "message to delete not found"),
+                    ("uneditable", "message can't be edited"),
+                    ("expired", "message can't be deleted"),
+                ):
+                    if pattern in description:
+                        kind = code
+                        break
+            except (ValueError, KeyError, TypeError, AttributeError, OSError, HTTPException, OverflowError):
+                pass
+        raise RequestError(error.code, retry, kind) from None
+    except (OSError, HTTPException, ValueError):
+        raise RequestError() from None
+
+
+def http_text(url: str, method: str = "GET", data: Optional[bytes] = None, headers: Optional[Dict[str, str]] = None) -> str:
+    try:
+        request = Request(url, data=data, headers=headers or {}, method=method)
+        return request_bytes(request, 30, urlopen).decode("utf-8")
+    except ValueError:
+        raise MonitorError("Invalid request or response") from None
 
 
 def http_bytes(url: str) -> bytes:
     request = Request(url, headers={"User-Agent": "avito-price-monitor/1.0"})
-    try:
-        with urlopen(request, timeout=60) as response:
-            return response.read()
-    except HTTPError as error:
-        body = error.read().decode("utf-8", errors="replace")[:500]
-        raise MonitorError("HTTP %s for %s: %s" % (error.code, url, body)) from error
-    except URLError as error:
-        raise MonitorError("Network error for %s: %s" % (url, error.reason)) from error
+    return request_bytes(request, 60, urlopen)
 
 
 def fetch_sheet(source: SheetSource) -> List[List[str]]:
@@ -406,19 +439,26 @@ def header_name(value: object) -> str:
 
 
 def is_price_header(value: object) -> bool:
-    return "price" in str(value or "").lower()
+    # Google exports either the machine header or the combined bilingual one.
+    return header_name(value) in {"price", "ценаprice", "priceцена", "ценаобъявленияprice"}
 
 
 def parse_price(value: object) -> Optional[int]:
-    if value is None:
+    if isinstance(value, bool) or value is None:
         return None
-    if isinstance(value, (int, float)) and not isinstance(value, bool):
+    if isinstance(value, (int, float)):
         candidate = float(value)
     else:
-        matched = re.search(r"\d[\d\s]*[.,]?\d*", str(value))
-        if not matched:
+        text = unicodedata.normalize("NFKC", str(value)).strip()
+        match = re.fullmatch(
+            r"(\d+(?:[ \t]+\d{3})*(?:[.,]\d+)?)(?:\s*(?:₽|руб\.?|рублей|р\.?|RUB))?",
+            text, re.IGNORECASE,
+        )
+        if not match:
             return None
-        candidate = float(matched.group(0).replace(" ", "").replace(",", "."))
+        candidate = float(re.sub(r"\s+", "", match[1]).replace(",", "."))
+    if not math.isfinite(candidate):
+        return None
     result = round(candidate)
     return result if 0 < result < 100_000_000 else None
 
@@ -1029,36 +1069,49 @@ def avito_json(url: str, headers: Dict[str, str]) -> Dict[str, object]:
     raise last_error or MonitorError("Avito request failed")
 
 
-def fetch_active_avito_items(config: Config) -> Dict[str, AvitoItem]:
-    token = get_avito_token(config)
-    headers = {"Authorization": "Bearer " + token}
-    result: Dict[str, AvitoItem] = {}
+class ActiveItems(dict):
+    incomplete = 0
+
+
+def fetch_active_avito_items(config: Config, headers=None) -> Dict[str, AvitoItem]:
+    headers = headers or {"Authorization": "Bearer " + get_avito_token(config)}
+    result = ActiveItems()
     incomplete_items = 0
     for page in range(1, config.max_avito_pages + 1):
         if page > 1:
             # Keep the regular hourly scan well under the listing endpoint's
             # burst limit.
             time.sleep(1)
-        payload = avito_json(AVITO_API + "/core/v1/items?page=" + str(page), headers)
-        resources = payload.get("resources", [])
-        if not isinstance(resources, list):
+        payload = avito_json(AVITO_API + "/core/v1/items?status=active&per_page=100&page=" + str(page), headers)
+        resources = payload.get("resources")
+        if not isinstance(resources, list) or not isinstance(payload.get("meta"), dict):
             raise MonitorError("Unexpected Avito item list response")
         for item in resources:
             if not isinstance(item, dict):
                 incomplete_items += 1
                 continue
             try:
-                parsed = AvitoItem(str(item["id"]), str(item.get("title", "")), int(item["price"]), str(item.get("status", "")), str(item.get("url", "")))
-            except (KeyError, TypeError, ValueError) as error:
+                price = parse_price(item["price"])
+                number = str(item["id"])
+                if not number.isdecimal() or int(number) < 1 or price is None or not item.get("status"):
+                    raise ValueError
+                parsed = AvitoItem(number, str(item.get("title", "")), price, item["status"], str(item.get("url", "")))
+            except (KeyError, TypeError, ValueError):
                 # Avito occasionally returns a partial resource without a
                 # price.  It cannot be compared reliably, so ignore only that
                 # resource instead of aborting monitoring for the whole city.
                 incomplete_items += 1
-                logging.warning("Skipping Avito resource without comparable price: %s", error)
+                logging.warning("Skipping incomplete Avito resource")
                 continue
             if parsed.status == "active":
+                if parsed.item_id in result:
+                    raise MonitorError("Avito listing changed during pagination")
                 result[parsed.item_id] = parsed
-        if len(resources) < int(payload.get("meta", {}).get("per_page", 25)):
+        size = int(payload["meta"].get("per_page", 0))
+        if not 0 < size <= 100 or int(payload["meta"].get("page", page)) != page:
+            raise MonitorError("Invalid pagination metadata")
+        if len(resources) < size:
+            result.incomplete = incomplete_items
             if incomplete_items:
                 logging.warning("Skipped %s incomplete Avito resources", incomplete_items)
             return result
@@ -1088,6 +1141,8 @@ def save_state(path: Path, state: Dict[str, Dict[str, str]]) -> None:
     with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=str(path.parent), delete=False) as handle:
         json.dump(state, handle, ensure_ascii=False, indent=2, sort_keys=True)
         handle.write("\n")
+        handle.flush()
+        os.fsync(handle.fileno())
         temporary = Path(handle.name)
     temporary.replace(path)
 
@@ -1106,29 +1161,55 @@ def format_parameters(values: Dict[str, str]) -> str:
     return ", ".join("%s: %s" % pair for pair in values.items() if pair[1])
 
 
+_telegram_lock = threading.Lock()
+_telegram_next = 0.0
+
+
 def telegram_request(config: Config, method: str, payload: Dict[str, str]) -> object:
-    """Call Telegram without allowing the bot token into diagnostic logs."""
-    try:
-        raw = http_text(
-            "https://api.telegram.org/bot%s/%s" % (config.telegram_token, method),
-            method="POST",
-            data=urlencode(payload).encode(),
-            headers={"Content-Type": "application/x-www-form-urlencoded"},
-        )
-    except MonitorError as error:
-        raise MonitorError(str(error).replace(config.telegram_token, "<redacted>")) from error
-    try:
-        response = json.loads(raw)
-    except json.JSONDecodeError as error:
-        raise MonitorError("Telegram returned an invalid response") from error
-    if not response.get("ok"):
-        raise MonitorError("Telegram rejected %s" % method)
-    return response.get("result")
+    """Rate-limit writes across projects. Retries of rejected calls are safe."""
+    if config.dry_run:
+        raise MonitorError("Telegram is disabled in dry-run mode")
+    global _telegram_next
+    paced = method in ("sendMessage", "editMessageText", "deleteMessage")
+    for attempt in range(3):
+        if paced:
+            with _telegram_lock:
+                wait = _telegram_next - time.monotonic()
+                if wait > 0:
+                    time.sleep(wait)
+                _telegram_next = time.monotonic() + 3.2
+        try:
+            raw = http_text(
+                "https://api.telegram.org/bot%s/%s" % (config.telegram_token, method),
+                method="POST", data=urlencode(payload).encode(),
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+            )
+            response = json.loads(raw)
+            if not isinstance(response, dict) or not response.get("ok"):
+                raise MonitorError("Telegram rejected " + method)
+            return response.get("result")
+        except RequestError as error:
+            if method == "editMessageText" and error.kind == "unchanged":
+                return True
+            if method == "deleteMessage" and error.kind == "gone":
+                return True
+            if error.status == 429:
+                delay = max(error.retry_after, 1) if error.retry_after else 60
+                if attempt < 2 and delay <= 120:
+                    time.sleep(delay)
+                    continue
+            elif (error.status == 0 or error.status >= 500) and method in (
+                    "editMessageText", "deleteMessage", "getUpdates") and attempt < 2:
+                time.sleep(2 ** attempt)
+                continue
+            raise
+        except (ValueError, MonitorError):
+            raise MonitorError("Telegram request failed: " + method) from None
 
 
 def send_telegram(config: Config, text: str) -> Optional[int]:
     if config.dry_run:
-        logging.info("DRY RUN Telegram notification:\n%s", text)
+        logging.info("DRY RUN Telegram notification suppressed")
         return None
     # Use the project-specific state-file name as a stable project identity.
     # Fail closed if a project has no topic rather than posting to General.
@@ -1164,7 +1245,7 @@ def delete_telegram(config: Config, message_id: int) -> None:
 
 def edit_telegram(config: Config, message_id: int, text: str) -> None:
     if config.dry_run:
-        logging.info("DRY RUN Telegram message edit %s:\n%s", message_id, text)
+        logging.info("DRY RUN Telegram edit suppressed")
         return
     telegram_request(config, "editMessageText", {
         "chat_id": config.telegram_chat_id,
@@ -1201,15 +1282,26 @@ def issue_title(issue: Issue) -> str:
 
 
 def issue_example(issue: Issue) -> str:
-    """Show the product and the three prices, without technical field labels."""
-    title = issue_title(issue)
-    lines = ["<b>%s</b>" % html.escape(title)]
-    client_price = format_price(issue.product.price) if issue.product.source_name not in {"Автозагрузка", "Авито"} else "не проверена"
-    lines.extend((
-        "👤 Клиент: <b>%s</b>" % html.escape(client_price),
-        "📥 Автозагрузка: <b>%s</b>" % html.escape(format_price(issue.autoload.price if issue.autoload else None)),
-        "📣 Авито: <b>%s</b>" % html.escape(format_price(issue.avito.price if issue.avito else None)),
-    ))
+    lines = ["<b>%s</b>" % html.escape(issue_title(issue))]
+    row = issue.autoload
+    identity = row.parameters.get("id", "") if row else ""
+    if issue.avito and identity:
+        lines.append("№%s · Id %s · стр. %s" % (
+            html.escape(issue.avito.item_id), html.escape(identity[:90]), row.row))
+    client = format_price(issue.product.price)
+    if issue.product.source_name in {"Автозагрузка", "Авито"}:
+        client = "не проверена"
+    if issue.match_category == "ambiguous_price":
+        client = "разные цены в прайсе"
+    labels = {"unknown_sim": "проверить SIM", "equivalent": "эквивалент"}
+    note = labels.get(issue.match_category, "")
+    if identity and issue.match_category != "unmatched":
+        note = " · ".join(filter(None, [note, "%s %s" % (issue.product.source_name[:45], issue.product.row)]))
+    lines.append("👤 Клиент: <b>%s</b>%s" % (html.escape(client), " · " + html.escape(note) if note else ""))
+    lines.append("📥 Автозагрузка: <b>%s</b>" % format_price(row.price if row else None))
+    if identity or issue.xml_price is not None:
+        lines.append("XML: <b>%s</b>" % (format_price(issue.xml_price) if issue.xml_price is not None else "не проверен"))
+    lines.append("📣 Авито: <b>%s</b>" % format_price(issue.avito.price if issue.avito else None))
     return "\n".join(lines)
 
 
@@ -1239,8 +1331,12 @@ def issue_digests(
             format_duration(grace),
         ),
     ]
+    if any(issue.autoload and issue.autoload.parameters.get("id") for issue in issues):
+        lines[2] = "Расхождений: <b>%d</b> · порог %s · %s МСК" % (
+            len(issues), format_duration(grace),
+            checked_at.astimezone(timezone(timedelta(hours=3))).strftime("%d.%m %H:%M"))
     if mentions:
-        lines.append(mentions)
+        lines.append(mentions[:500])
     heading = "\n".join(lines)
     continuation = "🏪 <b>%s</b> (продолжение)" % html.escape(project_name)
     batches: List[str] = []
@@ -1268,6 +1364,10 @@ def issue_signature(issues: Sequence[Issue]) -> str:
             issue.avito.price if issue.avito else None,
             issue.reasons,
             issue.match_note,
+            issue.match_category,
+            issue.xml_price,
+            issue.autoload.parameters.get("id", "") if issue.autoload else "",
+            (issue.product.source_name, issue.product.row, issue.autoload.row) if issue.autoload else (),
         ))
     encoded = json.dumps(sorted(items), ensure_ascii=False, separators=(",", ":"))
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
@@ -1306,6 +1406,9 @@ def cached_report_messages(meta: Dict[str, str]) -> List[str]:
 
 def replay_saved_report(config: Config) -> int:
     """Repost the last checked report without reading Sheets or Avito."""
+    from .delivery import enqueue, flush
+    if config.dry_run:
+        return 0
     lock_path = config.state_path.with_suffix(config.state_path.suffix + ".lock")
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     with lock_path.open("a+") as lock:
@@ -1315,6 +1418,10 @@ def replay_saved_report(config: Config) -> int:
             meta = state.get("__monitor__", {})
             if not isinstance(meta, dict):
                 raise MonitorError("No saved report for %s" % config.project_name)
+            if meta.get("outbox"):
+                return flush(config, state)
+            if meta.get("report_format_version") != "3" and meta.get("report_signature") != "ok":
+                raise MonitorError("Wait for a verified report")
             if meta.get("report_signature") == "ok":
                 return 0
             messages = cached_report_messages(meta)
@@ -1323,13 +1430,9 @@ def replay_saved_report(config: Config) -> int:
                 raise MonitorError("No saved report for %s" % config.project_name)
             if now_utc() - parse_timestamp(checked_at) > timedelta(minutes=config.check_interval_minutes * 3):
                 raise MonitorError("Saved report is too old for %s" % config.project_name)
-            active_ids, sent = replace_telegram_report(config, report_message_ids(meta), messages)
-            if active_ids:
-                meta["report_message_ids"] = [str(message_id) for message_id in active_ids]
-                meta.pop("report_message_id", None)
-                meta["last_digest_at"] = now_utc().isoformat()
-                save_state(config.state_path, state)
-            return sent
+            enqueue(meta, messages, meta.get("report_signature", ""), [], True, parse_timestamp(checked_at))
+            save_state(config.state_path, state)
+            return flush(config, state)
         finally:
             fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
 
@@ -1355,8 +1458,9 @@ def replace_telegram_report(
                     continue
                 try:
                     edit_telegram(config, old_id, body)
-                except MonitorError:
-                    # A manually deleted card cannot be edited. Send it again.
+                except RequestError as error:
+                    if error.kind not in {"gone", "uneditable"}:
+                        raise
                     obsolete_ids.append(old_id)
                 else:
                     active_ids.append(old_id)
@@ -1390,11 +1494,45 @@ def replace_telegram_report(
     return active_ids, len(created_ids) + len(edited)
 
 
+def product_index(products):
+    """Filter impossible comparisons only. Preserve workbook order and ties."""
+    lookup = defaultdict(set)
+    unindexed = set()
+
+    def keys(fields):
+        model = fields.get("model", "")
+        title = fields.get("title", "")
+        for name, value in (("model", model), ("title", title)):
+            if name in fields:
+                yield name, re.sub(r"[^a-zа-я0-9+]", "", value.lower().strip())
+        if model:
+            yield "canonical", canonical_model(model)
+            yield "canonical", canonical_model(model, fields.get("vendor", ""))
+        if title:
+            yield "description", canonical_title(title)
+
+    for index, product in enumerate(products):
+        if not product.parameters.get("model") and not product.parameters.get("title"):
+            unindexed.add(index)
+        for key in keys(product.parameters):
+            lookup[key].add(index)
+
+    def candidates(row):
+        indices = unindexed.copy()
+        for key in keys(row.parameters):
+            indices.update(lookup.get(key, ()))
+        return [products[i] for i in sorted(indices)]
+    return candidates
+
+
 class Monitor:
     def __init__(self, config: Config):
         self.config = config
+        self.verification = None
+        self.started_at = None
 
     def run_once(self, force_notify: bool = False) -> RunSummary:
+        self.started_at = now_utc()
         named_client_sources = [source for source in self.config.client_sources if named_tab_source(source)]
         if named_client_sources:
             client = fetch_named_client_products(named_client_sources, include_unpriced=True)
@@ -1409,92 +1547,100 @@ class Monitor:
             autoload = []
             for spreadsheet_id in self.config.autoload_spreadsheet_ids:
                 autoload.extend(fetch_avito_autoload_rows(spreadsheet_id))
-        active = fetch_active_avito_items(self.config)
-        issues = self._find_issues(client, autoload, active)
+        from .bindings import read_listings
+        if not client or not autoload:
+            raise MonitorError("Empty client or autoload workbook")
+        active, self.verification = read_listings(self.config, autoload)
+        issues = self._find_issues(client, self.verification.rows, active)
+        stats = self.verification.stats
+        logging.info("Price coverage: project=%s xml=%s last_import=%s counts=%s",
+                     self.config.project_name, self.verification.xml_status,
+                     self.verification.last_import or "unknown", dict(stats))
         if issues:
-            # Keep per-listing observations in the server log so a later
-            # five-hour alert can be audited across individual checks.
-            observations = [(
-                issue.avito.item_id if issue.avito else "",
-                issue.product.price,
-                issue.autoload.price if issue.autoload else None,
-                issue.avito.price if issue.avito else None,
-            ) for issue in issues]
+            observations = [[i.avito.item_id, i.product.price, i.autoload.price, i.avito.price,
+                             i.xml_price, i.match_category, i.product.row, i.autoload.row] for i in issues]
             logging.info("Issue observations: project=%s prices=%s", self.config.project_name,
                          json.dumps(observations, ensure_ascii=False, separators=(",", ":")))
         alerts, resolved = self._notify(issues, force_notify=force_notify)
-        return RunSummary(sum(product.price is not None for product in client), len(autoload), len(active), len(issues), alerts, resolved)
+        return RunSummary(sum(product.price is not None for product in client), len(autoload),
+                          len(active), len(issues), alerts, resolved)
 
-    def _find_issues(self, products: Sequence[Product], rows: Sequence[AutoloadRow], active: Dict[str, AvitoItem]) -> List[Issue]:
-        issues: List[Issue] = []
-        unmatched_count = 0
-        unmatched_examples: List[str] = []
-        unpriced_count = 0
-        unpriced_examples: List[str] = []
-        monitored_rows = [row for row in rows if is_used_item(row)]
-        # A client price can legitimately remain for an archived or unpublished
-        # product. Only autoload rows confirmed active by Avito are checked.
-        active_autoload = {row.ad_id: row for row in monitored_rows if row.ad_id and row.ad_id in active}
-        # An active listing outside the current feed has no autoload price to
-        # compare. Keep its ID, title and observed price for later audits.
-        missing_autoload = [active[item_id] for item_id in sorted(set(active) - set(active_autoload))]
-        if missing_autoload:
-            logging.warning(
-                "Skipped %s active listings without an autoload row: project=%s listings=%s",
-                len(missing_autoload),
-                self.config.project_name if self.config else "",
-                json.dumps([(item.item_id, item.title, item.price) for item in missing_autoload],
-                           ensure_ascii=False, separators=(",", ":")),
-            )
-        for item in active.values():
-            row = active_autoload.get(item.item_id)
-            if row is None:
+    def _find_issues(self, products: Sequence[Product], rows: Sequence[AutoloadRow],
+                     active: Dict[str, AvitoItem]) -> List[Issue]:
+        by_number = defaultdict(list)
+        for row in rows:
+            if row.ad_id in active and is_used_item(row):
+                by_number[row.ad_id].append(row)
+        review = self.verification
+        missing = [active[n] for n in sorted(active) if len(by_number.get(n, [])) != 1]
+        if missing and not review:
+            logging.warning("Skipped %d unverified listings: listings=%s", len(missing),
+                            json.dumps([(i.item_id, i.title, i.price) for i in missing[:5]],
+                                       ensure_ascii=False, separators=(",", ":")))
+        issues = []
+        candidates = product_index(products)
+        unmatched = 0
+        unpriced = []
+        for number, item in active.items():
+            group = by_number.get(number, [])
+            if len(group) != 1:
+                if review and len(group) > 1:
+                    review.hold(number, "duplicate_number")
                 continue
-            matches = matching_client_products(row, products)
+            row = group[0]
+            matches = matching_client_products(row, candidates(row))
+            xml = review.prices.get(number) if review else None
             if matches:
                 product = matches[0]
-                reasons: List[str] = []
-                if product.price is not None and row.price != product.price:
-                    reasons.append("цена не дошла из клиентской таблицы в автозагрузку")
-                if row.price is not None and row.price != item.price:
-                    reasons.append("цена не дошла из автозагрузки в Авито")
-                if reasons:
-                    issues.append(Issue("avito:%s" % item.item_id, product, row, item, tuple(reasons)))
-                if product.price is None:
-                    unpriced_count += 1
-                    if len(unpriced_examples) < 3:
-                        unpriced_examples.append("%s:%s (Avito %s) -> %s:%s" % (
-                            row.source_name, row.row, item.item_id, product.source_name, product.row,
-                        ))
+                if len({p.price for p in matches}) > 1:
+                    category = "ambiguous_price"
+                    product = replace(product, price=None)
+                elif product_matches(product, row):
+                    category = "exact"
+                elif semantic_product_matches(product, row):
+                    category = "equivalent"
+                else:
+                    category = "unknown_sim"
             else:
-                # A missing client link cannot establish a client-price gap,
-                # but the autoload and Avito prices can still be compared.
-                if row.price is not None and row.price != item.price:
-                    autoload_product = Product(
-                        "autoload:%s" % item.item_id,
-                        "Автозагрузка",
-                        row.row,
-                        {"title": row.title or item.title},
-                        row.price,
-                    )
-                    issues.append(Issue(
-                        "avito:%s" % item.item_id,
-                        autoload_product,
-                        row,
-                        item,
-                        ("цена не дошла из автозагрузки в Авито",),
-                    ))
-                unmatched_count += 1
-                if len(unmatched_examples) < 3:
-                    note = unmatched_client_note(row, products)
-                    unmatched_examples.append("%s:%s (Avito %s): %s" % (row.source_name, row.row, item.item_id, note))
-        if unpriced_count:
-            logging.info("Found %s active listings with a client row but no client price; examples: %s", unpriced_count, " | ".join(unpriced_examples))
-        if unmatched_count:
-            logging.warning("Skipped %s active listings without a confident client match; examples: %s", unmatched_count, " | ".join(unmatched_examples))
+                unmatched += 1
+                category = "unmatched"
+                product = Product("autoload:" + number, "Автозагрузка", row.row,
+                                  {"title": row.title or item.title}, None)
+
+            if matches and product.price is None:
+                unpriced.append("%s:%s" % (product.source_name, product.row))
+            if review:
+                review.stats[category] += 1
+                if product.price is None:
+                    review.stats["no_client_price"] += 1
+                    review.missing_client.add(number)
+                if xml != item.price and xml is not None:
+                    review.stats["xml_gap"] += 1
+            reasons = []
+            if product.price is not None and row.price is not None and row.price != product.price:
+                reasons.append("клиент и таблица отличаются" if review else
+                               "цена не дошла из клиентской таблицы в автозагрузку")
+            if xml is not None:
+                if row.price is not None and row.price != xml:
+                    reasons.append("таблица и XML отличаются")
+                if xml != item.price:
+                    reasons.append("XML и Авито отличаются")
+            elif row.price is not None and row.price != item.price:
+                reasons.append("таблица и Авито отличаются" if review else
+                               "цена не дошла из автозагрузки в Авито")
+            if reasons:
+                issues.append(Issue("avito:" + number, product, row, item, tuple(reasons),
+                                    match_category=category, xml_price=xml))
+        if unmatched:
+            logging.warning("%d listings without a confident client match", unmatched)
+        if unpriced:
+            logging.info("Found %d listings with a client row but no client price: %s", len(unpriced),
+                         ", ".join(unpriced[:3]))
         return issues
 
     def _notify(self, issues: Sequence[Issue], force_notify: bool = False) -> Tuple[int, int]:
+        if self.config.dry_run:
+            return 0, 0
         # A scheduled check and a manually requested report can finish at the
         # same time.  Serialise only the state/update phase so they cannot
         # both read the same prior report and send duplicates.
@@ -1508,128 +1654,140 @@ class Monitor:
                 fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
 
     def _notify_locked(self, issues: Sequence[Issue], force_notify: bool = False) -> Tuple[int, int]:
+        from .delivery import enqueue, flush
+
         state = load_state(self.config.state_path)
         current = now_utc()
         meta = state.setdefault("__monitor__", {})
         if not isinstance(meta, dict):
-            meta = {}
-            state["__monitor__"] = meta
+            raise MonitorError("Invalid project metadata")
+        review = self.verification
+        current_keys = {i.key for i in issues}
+        health = []
+        if review:
+            previous_count = meta.get("coverage", {}).get("active")
+            # Persist the peak during an incident, so the warning is not
+            # forgotten on the very next successful scan with the same drop.
+            baseline = meta.get("before_drop", previous_count)
+            count = len(review.active)
+            if baseline and baseline - count >= 10 and count <= baseline * 0.7:
+                meta["before_drop"] = baseline
+                health.append("Активных объявлений стало %d из %d. Проверьте охват." % (count, baseline))
+            else:
+                meta.pop("before_drop", None)
+            meta["coverage"] = dict(review.stats)
+            meta["unverified_numbers"] = review.gaps
+            meta["missing_client_numbers"] = sorted(review.missing_client)
+            meta["xml_status"] = review.xml_status
+            meta["last_import"] = review.last_import
+            if count and not review.rows and review.stats["second_hand"] < count:
+                health.append("Не удалось подтвердить связь активных объявлений с таблицей.")
+            if review.stats["xml_gap"] and review.last_import:
+                try:
+                    imported = parse_timestamp(review.last_import.replace("Z", "+00:00"))
+                    if current - imported >= self.config.mismatch_grace:
+                        health.append("Последний завершённый импорт %s МСК." % imported.astimezone(
+                            timezone(timedelta(hours=3))).strftime("%d.%m %H:%M"))
+                except ValueError:
+                    logging.warning("Invalid import timestamp: %s", self.config.project_name)
         meta["last_checked_at"] = current.isoformat()
-        current_keys = {issue.key for issue in issues}
-        due: List[Tuple[Issue, Dict[str, str], timedelta]] = []
+        meta["last_started_at"] = (self.started_at or current).isoformat()
+        due = []
         for issue in issues:
+            number = issue.avito.item_id if issue.avito else ""
             entry = state.get(issue.key)
-            if not entry:
-                # Older versions keyed the timer by the client row hash. A
-                # reordered or edited row could therefore restart five hours
-                # for the same Avito ad. Carry its timer to the stable ad ID.
-                item_id = issue.avito.item_id if issue.avito else ""
-                legacy_keys = [key for key in state if key != "__monitor__" and key != issue.key
-                               and (key.endswith(":" + item_id) or key == "autoload:%s:avito-price" % item_id)] if item_id else []
-                if legacy_keys:
-                    legacy_entries = [state.pop(key) for key in legacy_keys]
-                    entry = {
-                        "first_seen": min(value["first_seen"] for value in legacy_entries),
-                        "notified": "true" if any(value.get("notified") == "true" for value in legacy_entries) else "false",
-                    }
-                    state[issue.key] = entry
-            if not entry:
+            if not entry and number:
+                legacy = [k for k in state if k not in ("__monitor__", issue.key)
+                          and (k.endswith(":" + number) or k == "autoload:%s:avito-price" % number)]
+                if legacy:
+                    entries = [state.pop(k) for k in legacy]
+                    entry = {"first_seen": min(v["first_seen"] for v in entries),
+                             "notified": "true" if any(v.get("notified") == "true" for v in entries) else "false"}
+            identity = ""
+            if issue.autoload and issue.autoload.parameters.get("id"):
+                p = issue.autoload.parameters
+                identity = json.dumps([
+                    review.account if review else "", p["id"],
+                    [normalized(p.get(k, "")) for k in ("vendor", "model", "memorysize", "color", "simconfig", "ramsize")],
+                    normalized(p.get("title", "")) if not p.get("model") else "",
+                ], ensure_ascii=False)
+            migrated_conflict = review and number in review.corrected and entry and not entry.get("identity")
+            if not entry or migrated_conflict or (identity and entry.get("identity") not in (None, identity)):
                 entry = {"first_seen": current.isoformat(), "notified": "false"}
-                state[issue.key] = entry
+            if identity:
+                entry["identity"] = identity
+            if entry.get("paused_at"):
+                pause = current - parse_timestamp(entry.pop("paused_at"))
+                entry["first_seen"] = (parse_timestamp(entry["first_seen"]) + pause).isoformat()
+            entry.pop("absent", None)
+            entry["client_gap"] = bool(issue.autoload and issue.product.price is not None
+                                       and issue.product.price != issue.autoload.price)
+            entry["xml_gap"] = bool(issue.autoload and issue.avito and issue.xml_price is not None
+                                    and (issue.xml_price != issue.avito.price or issue.xml_price != issue.autoload.price))
+            state[issue.key] = entry
             elapsed = current - parse_timestamp(entry["first_seen"])
-            # Once a card has been deliberately sent (for example, for a
-            # requested manual check), keep it live during the usual grace
-            # period too.  Otherwise the very next routine check would remove
-            # a card that was just sent early.
             if force_notify or entry.get("notified") == "true" or elapsed >= self.config.mismatch_grace:
-                due.append((issue, entry, elapsed))
+                due.append(issue)
 
-        # One project owns one complete current report. It may need several
-        # Telegram messages solely because Telegram limits each one to 4,096
-        # characters. The IDs let us delete its previous full report later.
-        previous_message_ids = report_message_ids(meta)
-        previous_signature = str(meta.get("report_signature", ""))
-        last_digest_value = str(meta.get("last_digest_at", ""))
-        last_digest = parse_timestamp(last_digest_value) if last_digest_value else None
-        daily_refresh = morning_report_due(meta, current)
-
-        alerts_sent = 0
-        if due:
-            mentions = " ".join(dict.fromkeys(
-                tag for tag in os.getenv("ALERT_MENTIONS", "").split()
-                if re.fullmatch(r"@[A-Za-z0-9_]{5,32}", tag)
-            ))
-            signature = issue_signature([issue for issue, _, _ in due])
-            if mentions:
-                signature += "|" + mentions
-            # Manual delivery is useful for a one-off requested check, but a
-            # second click immediately afterwards must not duplicate a full
-            # multi-message report.
-            manual_refresh = force_notify and (
-                last_digest is None or current - last_digest >= timedelta(minutes=5)
-            )
-            needs_refresh = (
-                manual_refresh
-                or
-                meta.get("report_format_version") != "2"
-                or
-                previous_signature != signature
-                or last_digest is None
-                or daily_refresh
-            )
-            # A message created by a version before this change has no stored
-            # ID, so leave it alone until its normal repeat window expires.
-            if not previous_message_ids and last_digest is not None and current - last_digest < self.config.notification_repeat and not force_notify:
-                needs_refresh = False
-            if needs_refresh:
-                messages = issue_digests(
-                    self.config.project_name,
-                    [issue for issue, _, _ in due],
-                    self.config.mismatch_grace,
-                    current,
-                    mentions=mentions,
-                )
-                active_ids, new_messages = replace_telegram_report(
-                    self.config, previous_message_ids, messages,
-                    () if manual_refresh or daily_refresh or previous_signature == "ok" else cached_report_messages(meta),
-                )
-                if active_ids:
-                    meta["report_message_ids"] = [str(message_id) for message_id in active_ids]
-                    meta.pop("report_message_id", None)
-                    meta["report_messages"] = messages
-                meta["report_signature"] = signature
-                meta["report_format_version"] = "2"
-                meta["last_digest_at"] = current.isoformat()
-                alerts_sent += new_messages
-            elif previous_message_ids and not cached_report_messages(meta):
-                # Upgrade state files written before report bodies were kept.
-                meta["report_messages"] = issue_digests(
-                    self.config.project_name,
-                    [issue for issue, _, _ in due],
-                    self.config.mismatch_grace,
-                    current,
-                    mentions=mentions,
-                )
-            for _, entry, _ in due:
-                entry["notified"] = "true"
-
-        resolved_keys: List[str] = []
+        resolved = 0
+        held = []
         for key in list(state):
-            if key == "__monitor__":
-                continue
-            if key in current_keys:
+            if key == "__monitor__" or key in current_keys:
                 continue
             entry = state[key]
-            if entry.get("notified") == "true":
-                resolved_keys.append(key)
+            if review:
+                number = key.rsplit(":", 1)[-1]
+                absent = number not in review.active
+                incomplete = review.stats["incomplete"] or not review.active or meta.get("before_drop")
+                if absent and not incomplete:
+                    entry["absent"] = entry.get("absent", 0) + 1
+                else:
+                    entry.pop("absent", None)
+                if (number in review.uncertain
+                        or (number in review.missing_client and entry.get("client_gap", True))
+                        or (number in review.active and entry.get("xml_gap") and number not in review.prices)
+                        or (absent and (incomplete or entry["absent"] < 2))):
+                    entry.setdefault("paused_at", current.isoformat())
+                    if entry.get("notified") == "true":
+                        held.append(number)
+                    continue
+            if entry.get("notified") == "true" and (not review or number in review.active):
+                resolved += 1
             del state[key]
 
-        if not due:
-            # Remove every part silently and forget the old delivery time so
-            # the next confirmed incident always creates a fresh notification.
-            replace_telegram_report(self.config, previous_message_ids, [])
-            for key in ("report_message_ids", "report_message_id", "report_messages", "last_digest_at"):
-                meta.pop(key, None)
+        if held:
+            health.append("Не удалось перепроверить %d прежних позиций. Примеры №%s." % (
+                len(held), ", №".join(sorted(held)[:5])))
+        mentions = " ".join(dict.fromkeys(
+            tag for tag in os.getenv("ALERT_MENTIONS", "").split()
+            if re.fullmatch(r"@[A-Za-z0-9_]{5,32}", tag)
+        ))
+        signature = issue_signature(due) + "|" + mentions if due else "ok"
+        if health:
+            signature += "|" + "|".join(health)
+        last = meta.get("last_digest_at")
+        manual = force_notify and (not last or current - parse_timestamp(last) >= timedelta(minutes=5))
+        pending = meta.get("outbox")
+        if due or health:
+            fresh = manual or (morning_report_due(meta, current) and not pending)
+            if (pending or fresh or signature != meta.get("report_signature")
+                    or meta.get("report_format_version") != "3" or not report_message_ids(meta)):
+                messages = issue_digests(self.config.project_name, due, self.config.mismatch_grace, current,
+                                         mentions=mentions) if due else []
+                if health:
+                    warning = "🏪 <b>%s</b>\n⚠️ %s" % (
+                        html.escape(self.config.project_name), "\n".join(map(html.escape, health)))
+                    if messages and len(messages[0]) + len(warning) + 2 < 3900:
+                        messages[0] += "\n\n" + warning
+                    else:
+                        messages.append(warning)
+                enqueue(meta, messages, signature, [i.key for i in due], fresh, current)
+        elif pending or report_message_ids(meta):
+            enqueue(meta, [], "ok", [], False, current)
+        else:
             meta["report_signature"] = "ok"
+            for field in ("report_messages", "last_digest_at", "report_message_ids", "report_message_id"):
+                meta.pop(field, None)
+        # Commit observations and pending intent before the first network write.
         save_state(self.config.state_path, state)
-        return alerts_sent, len(resolved_keys)
+        return flush(self.config, state), resolved
