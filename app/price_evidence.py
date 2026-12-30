@@ -61,7 +61,9 @@ def _model(value):
 
 def specs(data):
     return {key: data.get(key, "") for key in
-            ("model", "memorysize", "ramsize", "color", "simconfig", "condition", "devicehistory", "akb")}
+            ("model", "memorysize", "ramsize", "color", "simconfig", "condition", "devicehistory", "akb",
+             "screencondition", "casecondition", "vendor", "category", "ssdsize", "ssdcapacity",
+             "hddsize", "storage", "storagesize", "processor", "processormodel", "cpu")}
 
 
 class Evidence:
@@ -153,6 +155,7 @@ class Evidence:
         return detail
 
     def missing(self, row, nearby):
+        from .variants import notebook_pair
         info = client_gap(row, nearby, self.shifted)
         if info.get("candidates"):
             return info
@@ -160,10 +163,17 @@ class Evidence:
         model = _model(fields["model"])
         similar = self.by_model.get(model, [])
         if similar:
+            pair = notebook_pair(row)
+            if pair:
+                # The title still identifies useful candidates even if a
+                # conflicting structured field prevented a trusted match.
+                fields["ramsize"], fields["memorysize"] = pair
+                info["title_pair"] = pair
             sizes = {canonical_memory(p.parameters.get("memorysize")) for p in similar}
             storage = canonical_memory(fields["memorysize"])
             if storage and storage not in sizes and "" not in sizes:
-                return {"detail": "storage_missing", "available": sorted(sizes)}
+                info.update(detail="storage_missing", available=sorted(sizes))
+                return info
             same_size = [p for p in similar if canonical_memory(p.parameters.get("memorysize")) == storage]
             if fields["akb"]:
                 same_battery = [p for p in same_size if p.parameters.get("akb") == fields["akb"]]
@@ -206,5 +216,6 @@ class Evidence:
             diffs = {k: [v, p.parameters.get(k, "")] for k, v in fields.items()
                      if (k in p.parameters or k == "akb" and v)
                      and canonical_parameter(k, v) != canonical_parameter(k, p.parameters.get(k, ""))}
-            options.append({"sheet": p.source_name, "row": p.row, "differences": diffs})
+            options.append({"sheet": p.source_name, "row": p.row, "differences": diffs,
+                            "price": p.price, "fields": {k: v for k, v in p.parameters.items() if k in fields}})
         return sorted(options, key=lambda x: len(x["differences"]))[:3]

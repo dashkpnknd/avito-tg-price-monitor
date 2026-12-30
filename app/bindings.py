@@ -34,6 +34,7 @@ class Verification:
     observations: Dict[str, dict] = field(default_factory=dict)
     client_gaps: Dict[str, dict] = field(default_factory=dict)
     recovered: Dict[str, str] = field(default_factory=dict)
+    variant_matches: Dict[str, dict] = field(default_factory=dict)
     retained: Dict[str, AutoloadRow] = field(default_factory=dict)
     account: str = ""
     xml_status: str = "unavailable"

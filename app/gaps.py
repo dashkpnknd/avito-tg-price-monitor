@@ -18,7 +18,8 @@ LABELS = {
     "ram_missing": "Нет такого объёма ОЗУ при этой памяти",
     "unlabelled_columns": "Кандидат в D/E без заголовков",
 }
-FIELDS = dict(FIELD_LABELS, condition="Состояние", devicehistory="Активация")
+FIELDS = dict(FIELD_LABELS, condition="Состояние", devicehistory="Активация",
+              screencondition="Экран", casecondition="Корпус", vendor="Бренд")
 
 
 def reason(gap):
@@ -49,10 +50,16 @@ def explain(gap):
         lines.append(kind + " в прайсе — " + ", ".join(x.replace("gb", " ГБ") for x in gap["available"][:8]))
     for near in gap.get("nearby_rows", [])[:1]:
         fields = near["differences"]
+        if near.get("price") and gap.get("title_pair"):
+            lines.append("Для проверки — %s, стр. %s, %s. Цена не подтверждена." %
+                         (near["sheet"], near["row"], format_price(near["price"])))
         if fields:
             diffs = ["%s «%s» → «%s»" % (FIELDS.get(k, k), fields[k][0] or "пусто", fields[k][1] or "пусто")
                      for k in sorted(fields, key=lambda k: k != "condition")]
             lines.append("Кандидат %s, стр. %s. %s" % (near["sheet"], near["row"], ", ".join(diffs)))
+        elif not gap.get("title_pair"):
+            lines.append("Кандидат %s, стр. %s. Недостаточно данных для выбора." %
+                         (near["sheet"], near["row"]))
     if gap.get("other_titles"):
         lines.append("В прайсе есть " + " / ".join(dict.fromkeys(r[2] for r in gap["other_titles"][:2])))
     return "\n".join(lines)

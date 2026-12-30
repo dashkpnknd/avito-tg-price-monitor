@@ -27,6 +27,13 @@ def network_model(row):
     return model + " " + match[2]
 
 
+def notebook_pair(row):
+    pair = re.search(r" (?P<ram>\d+)/(?P<space>\d+)(?P<unit>Gb|Tb|ГБ|ТБ)? ", row.title, re.I)
+    if pair and row.title.lower().startswith("macbook "):
+        return pair["ram"] + "gb", canonical_memory(pair["space"] + (pair["unit"] or "gb"))
+    return None
+
+
 def notebook_fields(row):
     """Accept an explicit RAM/SSD pair only on a structured MacBook record."""
     f = row.parameters
@@ -52,10 +59,35 @@ def notebook_fields(row):
         return None
     size = canonical_memory(storage + (unit or "gb"))
     for name in ("memorysize", "ssdsize", "ssdcapacity", "hddsize", "storage", "storagesize"):
-        if f.get(name) and canonical_memory(f[name]) not in (size, size[:-2]):
+        raw = f.get(name, "")
+        # A separate HDD column often says that the laptop has no HDD.
+        if name == "hddsize" and normalized(raw) in ("нет", "0", "0гб", "безhdd", "отсутствует"):
+            continue
+        if raw and canonical_memory(raw) not in (size, size[:-2]):
             return None
     return dict(model=normalized(f["model"]), chip=normalized(chip), ramsize=ram + "gb",
                 memorysize=size, color=normalized(color))
+
+
+def mixed_template_matches(product, row):
+    """An empty phone-only field may be absent from another category."""
+    data = dict(row.parameters)
+    for name in ("simconfig", "akb", "devicehistory", "screencondition", "casecondition"):
+        if not product.parameters.get(name) and not data.get(name):
+            data[name] = ""
+    return semantic_product_matches(product, replace(row, parameters=data))
+
+
+def battery_matched_phone(row, products):
+    """Match a used handset only with the same battery and explicit condition."""
+    f = row.parameters
+    if (normalized(f.get("condition")) != "бу" or not re.fullmatch(r"(?:[1-9]\d?|100)\s*%?", f.get("akb", ""))
+            or not f.get("devicehistory") or not f.get("simconfig")):
+        return []
+    required = ("condition", "model", "memorysize", "ramsize", "color", "simconfig", "akb", "devicehistory")
+    matched = [p for p in products if all(p.parameters.get(k) for k in required)
+               and mixed_template_matches(p, row)]
+    return matched if len(matched) == 1 else []
 
 
 def notebook_products(row, products, fields):
@@ -67,11 +99,6 @@ def notebook_products(row, products, fields):
             continue
         if normalized(p.parameters["model"]) != fields["model"]:
             continue
-        # Phone-only columns in a mixed client template can be empty on a laptop.
-        check = dict(expanded)
-        for name in ("simconfig", "akb", "devicehistory", "screencondition", "casecondition"):
-            if not p.parameters.get(name) and not check.get(name):
-                check[name] = ""
-        if semantic_product_matches(p, replace(row, parameters=check)):
+        if mixed_template_matches(p, replace(row, parameters=expanded)):
             result.append(p)
     return result if len(result) == 1 else []

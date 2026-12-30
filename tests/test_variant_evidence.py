@@ -141,3 +141,31 @@ class VariantTests(unittest.TestCase):
                     bot._handle_callback({"from": {"id": uid}, "message": {"chat": {"id": 7, "type": kind}},
                                           "data": "gaps"}, {})
                 send.assert_called_once()
+
+    def test_used_template_requires_condition_battery_and_all_material_fields(self):
+        fields = dict(model="Phone", memorysize="128 ГБ", ramsize="6 ГБ", simconfig="SIM + eSIM",
+                      color="зелёный", akb="79", condition="Б/у", devicehistory="Активированный")
+        row = ad(5, 80000, **fields)
+        person = client(8, 82000, **fields, screencondition="", casecondition="")
+        _, (issue,) = self.compare([row], [person])
+        self.assertEqual(issue.match_category, "battery_match")
+        for override in (dict(akb="77"), dict(condition="Новое"), dict(casecondition="Царапины"),
+                         dict(screencondition="Трещина"), dict(color="белый")):
+            other = replace(person, parameters=dict(person.parameters, **override))
+            review, issues = self.compare([row], [other])
+            self.assertFalse(issues)
+            self.assertIn(row.ad_id, review.missing_client)
+            if "casecondition" in override:
+                self.assertIn("Царапины", gaps.explain(review.client_gaps[row.ad_id]))
+        self.assertFalse(self.compare([row], [person, replace(person, row=9, price=80000)])[1])
+
+    def test_laptop_without_secondary_hdd_and_mixed_condition_template(self):
+        row = replace(self.mac, parameters=dict(self.mac.parameters, hddsize="Нет", ssdsize="1 ТБ"))
+        self.assertEqual(self.compare([row], [self.price])[1][0].match_category, "notebook_title")
+        other = replace(self.price, parameters=dict(self.price.parameters, casecondition="Есть следы"))
+        review, issues = self.compare([row], [other])
+        self.assertFalse(issues)
+        gap = review.client_gaps[row.ad_id]
+        self.assertEqual(gap["nearby_rows"][0]["row"], 11)
+        self.assertIn("Есть следы", gaps.explain(gap))
+        self.assertNotIn("other_titles", gap)

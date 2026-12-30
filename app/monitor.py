@@ -1348,7 +1348,8 @@ def issue_example(issue: Issue) -> str:
     if issue.match_category == "ambiguous_price":
         client = "разные цены в прайсе"
     labels = {"unknown_sim": "проверить SIM", "equivalent": "эквивалент",
-              "notebook_title": "память из названия", "network_title": "сеть из названия"}
+              "notebook_title": "память из названия", "network_title": "сеть из названия",
+              "battery_match": "б/у, АКБ совпадает"}
     note = labels.get(issue.match_category, "")
     if identity and issue.match_category not in ("unmatched", "ambiguous_price"):
         note = " · ".join(filter(None, [note, "%s %s" % (issue.product.source_name[:45], issue.product.row)]))
@@ -1625,7 +1626,7 @@ class Monitor:
     def _find_issues(self, products: Sequence[Product], rows: Sequence[AutoloadRow],
                      active: Dict[str, AvitoItem], source_rows=None) -> List[Issue]:
         from .price_evidence import Evidence, specs
-        from .variants import network_model
+        from .variants import battery_matched_phone, network_model
         by_number = defaultdict(list)
         for row in rows:
             if row.ad_id in active and is_used_item(row):
@@ -1672,6 +1673,9 @@ class Monitor:
             if not matches and row.title.lower().startswith("macbook "):
                 matches = evidence.notebook_matches(row, nearby)
                 derived = "notebook_title"
+            elif not matches and not model and row.parameters.get("akb"):
+                matches = battery_matched_phone(row, nearby)
+                derived = "battery_match"
             xml = review.prices.get(number) if review else None
             if matches:
                 product = matches[0]
@@ -1696,6 +1700,12 @@ class Monitor:
                 unpriced.append("%s:%s" % (product.source_name, product.row))
             if review:
                 review.stats[category] += 1
+                if derived and category == derived and product.price is not None:
+                    review.variant_matches[number] = {
+                        "method": derived, "id": row.parameters.get("id"), "row": row.row,
+                        "client": [product.source_name, product.row, product.price],
+                        "prices": [row.price, xml, item.price],
+                    }
                 if product.price is None:
                     review.stats["no_client_price"] += 1
                     review.missing_client.add(number)
@@ -1787,6 +1797,7 @@ class Monitor:
             meta["account"] = review.account
             meta["unverified_details"] = review.track(previous, current.isoformat())
             meta["recovered_numbers"] = review.recovered
+            meta["variant_matches"] = review.variant_matches
             meta["missing_client_details"] = review.client_gaps
             meta["missing_client_numbers"] = sorted(review.missing_client)
             meta["xml_status"] = review.xml_status
