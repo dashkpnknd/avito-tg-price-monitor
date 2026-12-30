@@ -2,7 +2,7 @@
 import re
 from dataclasses import replace
 
-from .monitor import canonical_memory, normalized, semantic_product_matches
+from .monitor import canonical_memory, is_unknown, normalized, semantic_product_matches
 
 
 def network(title):
@@ -88,6 +88,48 @@ def battery_matched_phone(row, products):
     matched = [p for p in products if all(p.parameters.get(k) for k in required)
                and mixed_template_matches(p, row)]
     return matched if len(matched) == 1 else []
+
+
+def galaxy_title_match(row, products):
+    """Require the full branded client model in Title and a unique configuration."""
+    f = row.parameters
+    title = normalized(row.title)
+    if (normalized(f.get("vendor")) != "samsung" or normalized(f.get("category")) != "телефоны"
+            or not re.fullmatch(r"samsungs\d{2}(?:ultra|fe|plus|\+)?", title)
+            or normalized(f.get("model")) != "galaxy" + title[len("samsung"):]):
+        return []
+    required = ("memorysize", "ramsize", "color", "condition", "simconfig")
+    if normalized(f.get("condition")) == "бу":
+        required += ("devicehistory", "casecondition", "screencondition")
+    if not all(f.get(k) for k in required):
+        return []
+    matches = []
+    for p in products:
+        # Also count competing spellings of the same model. A title must
+        # never break a tie between otherwise identical configurations.
+        candidate = replace(row, parameters=dict(f, model=p.parameters["model"]))
+        if semantic_product_matches(p, candidate, allow_unknown_sim=is_unknown(f["simconfig"])):
+            matches.append(p)
+    if len(matches) != 1:
+        return []
+    data = matches[0].parameters
+    if (normalized(data["model"]) != title or not all(data.get(k) for k in required)
+            or is_unknown(data["simconfig"])):
+        return []
+    return matches
+
+
+def missing_case_reference(row, products):
+    """A blank case cell never confirms the declared condition of a used phone."""
+    f = row.parameters
+    if (normalized(f.get("casecondition")) != "бездефектов" or not f.get("screencondition")
+            or is_unknown(f.get("simconfig"))):
+        return None
+    relaxed = replace(row, parameters=dict(f, casecondition=""))
+    hits = battery_matched_phone(relaxed, products)
+    if hits and hits[0].parameters.get("screencondition") and "casecondition" in hits[0].parameters:
+        return hits[0]
+    return None
 
 
 def notebook_products(row, products, fields):

@@ -17,6 +17,8 @@ LABELS = {
     "storage_missing": "Нет такого объёма памяти",
     "ram_missing": "Нет такого объёма ОЗУ при этой памяти",
     "unlabelled_columns": "Кандидат в D/E без заголовков",
+    "notebook_model_missing": "Модель ноутбука с этим годом не найдена в поле Model",
+    "missing_case": "В прайсе не указано состояние корпуса",
 }
 FIELDS = dict(FIELD_LABELS, condition="Состояние", devicehistory="Активация",
               screencondition="Экран", casecondition="Корпус", vendor="Бренд")
@@ -40,6 +42,12 @@ def explain(gap):
     if gap.get("aligned_row"):
         tab, line, price = gap["aligned_row"]
         lines.append("По соседним строкам возможна стр. %s — %s" % (line, format_price(price)))
+    if gap.get("case_reference"):
+        tab, line, price = gap["case_reference"]
+        lines.append("АКБ и экран совпадают. %s, стр. %s — %s" %
+                     (tab, line, format_price(price) if price else "цена не указана"))
+    if gap.get("detail") == "notebook_model_missing":
+        lines.append("Выгрузка — " + gap["specs"]["model"])
     for candidate in gap.get("candidates", [])[:2]:
         lines.append("%s, стр. %s — %s" % (candidate["tab"], candidate["row"],
                      format_price(candidate["unconfirmed_price"]) if candidate["unconfirmed_price"] else "пусто"))

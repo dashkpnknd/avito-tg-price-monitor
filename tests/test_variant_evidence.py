@@ -169,3 +169,49 @@ class VariantTests(unittest.TestCase):
         self.assertEqual(gap["nearby_rows"][0]["row"], 11)
         self.assertIn("Есть следы", gaps.explain(gap))
         self.assertNotIn("other_titles", gap)
+
+    def test_samsung_model_requires_title_brand_unique_sku_and_known_attributes(self):
+        fields = dict(memorysize="256 ГБ", ramsize="12 ГБ", color="серый", condition="Б/у",
+                      casecondition="Царапины", screencondition="Без дефектов", devicehistory="Активированный")
+        row = ad(5, 51000, model="Galaxy S24 Ultra", vendor="Samsung", category="Телефоны",
+                 title="Samsung S24 Ultra", simconfig="Не знаю", **fields)
+        item = client(8, 51990, model="Samsung S24 Ultra", simconfig="SIM + eSIM", **fields)
+        check, (issue,) = self.compare([row], [item])
+        self.assertIn("проверить SIM", m.issue_example(issue))
+        self.assertEqual(check.variant_matches[row.ad_id]["method"], "galaxy_unknown_sim")
+        for overrides in (dict(model="Galaxy S24+"), dict(title="Samsung S24"), dict(vendor="Google"),
+                          dict(ramsize="8 ГБ"), dict(color="желтый"), dict(casecondition="Без дефектов"),
+                          dict(simconfig="2 SIM"), dict(akb="77")):
+            other = replace(row, parameters=dict(row.parameters, **overrides))
+            self.assertFalse(self.compare([other], [item])[1], overrides)
+        for override in (dict(simconfig="2 SIM"), dict(model="Samsung Galaxy S24 Ultra"), {}):
+            other = replace(item, row=9, price=49990, parameters=dict(item.parameters, **override))
+            self.assertFalse(self.compare([row], [item, other])[1])
+
+    def test_blank_case_only_yields_reference_price(self):
+        fields = dict(model="iPhone 14", ramsize="6 ГБ", memorysize="128 ГБ", akb="74",
+                      condition="Б/у", color="синий", simconfig="2 SIM", screencondition="Без дефектов",
+                      devicehistory="Активированный")
+        row = ad(1, 20000, casecondition="Без дефектов", **fields)
+        item = client(2, 21000, casecondition="", **fields)
+        check, issues = self.compare([row], [item])
+        self.assertFalse(issues)
+        gap = check.client_gaps[row.ad_id]
+        self.assertEqual(gap["reference_delta"], 1000)
+        self.assertIn("корпуса", gaps.explain(gap))
+        for changes in (dict(screencondition="Царапины"), dict(akb=""), dict(color="черный"),
+                        dict(akb="75"), dict(casecondition="Царапины")):
+            other = replace(item, parameters=dict(item.parameters, **changes))
+            check, issues = self.compare([row], [other])
+            self.assertFalse(issues)
+            self.assertNotIn("reference_delta", check.client_gaps[row.ad_id])
+        check, _ = self.compare([row], [item, item])
+        self.assertNotIn("reference_delta", check.client_gaps[row.ad_id])
+
+    def test_missing_macbook_model_does_not_suggest_another_generation(self):
+        check, issues = self.compare([self.mac], [client(3, 150000, title="MacBook Pro 14 M5")])
+        self.assertFalse(issues)
+        gap = check.client_gaps[self.mac.ad_id]
+        self.assertEqual(gap["detail"], "notebook_model_missing")
+        self.assertIn("(2023)", gaps.explain(gap))
+        self.assertNotIn("M5", gaps.explain(gap))

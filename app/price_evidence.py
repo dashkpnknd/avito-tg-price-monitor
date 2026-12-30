@@ -103,7 +103,13 @@ class Evidence:
             return []
         return notebook_products(row, nearby, fields)
 
+    def galaxy_matches(self, row):
+        from .variants import galaxy_title_match
+        return galaxy_title_match(row, self.by_model.get(_model(row.parameters.get("model")), []))
+
     def reference_price(self, row, detail):
+        if "case_reference" in detail:
+            return detail["case_reference"][2]
         if "aligned_row" in detail:
             return detail["aligned_row"][2]
         references = detail.get("candidates", [])
@@ -155,7 +161,7 @@ class Evidence:
         return detail
 
     def missing(self, row, nearby):
-        from .variants import notebook_pair
+        from .variants import missing_case_reference, notebook_pair
         info = client_gap(row, nearby, self.shifted)
         if info.get("candidates"):
             return info
@@ -186,6 +192,10 @@ class Evidence:
                 if ram and available and "" not in available and ram not in available:
                     info.update(detail="ram_missing", available=sorted(available))
                 info["nearby_rows"] = self._nearby(fields, same_size)
+                if len(same_size) == 1:
+                    ref = missing_case_reference(row, same_size)
+                    if ref:
+                        info.update(detail="missing_case", case_reference=[ref.source_name, ref.row, ref.price])
                 if fields["condition"] and all(
                     p.parameters.get("condition") and normalized(p.parameters["condition"]) != normalized(fields["condition"])
                     for p in same_size
@@ -196,6 +206,9 @@ class Evidence:
         # Keep nearby title variants visible without accepting another screen
         # size, revision, kit, or band as a substitute.
         tokens = row.title.split()
+        if notebook_pair(row) and model:
+            info.update(detail="notebook_model_missing", title_pair=notebook_pair(row))
+            return info
         if len(tokens) >= 3:
             prefix = normalized(" ".join(tokens[:3]))
             titles = [p for p in self.titles if prefix and normalized(p.title).startswith(prefix)]

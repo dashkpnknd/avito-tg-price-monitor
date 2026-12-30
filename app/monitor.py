@@ -1349,7 +1349,8 @@ def issue_example(issue: Issue) -> str:
         client = "разные цены в прайсе"
     labels = {"unknown_sim": "проверить SIM", "equivalent": "эквивалент",
               "notebook_title": "память из названия", "network_title": "сеть из названия",
-              "battery_match": "б/у, АКБ совпадает"}
+              "battery_match": "б/у, АКБ совпадает", "galaxy_title": "модель из названия",
+              "galaxy_unknown_sim": "модель из названия, проверить SIM"}
     note = labels.get(issue.match_category, "")
     if identity and issue.match_category not in ("unmatched", "ambiguous_price"):
         note = " · ".join(filter(None, [note, "%s %s" % (issue.product.source_name[:45], issue.product.row)]))
@@ -1673,7 +1674,10 @@ class Monitor:
             if not matches and row.title.lower().startswith("macbook "):
                 matches = evidence.notebook_matches(row, nearby)
                 derived = "notebook_title"
-            elif not matches and not model and row.parameters.get("akb"):
+            elif not matches and not model and normalized(row.parameters.get("vendor")) == "samsung":
+                matches = evidence.galaxy_matches(row)
+                derived = "galaxy_unknown_sim" if is_unknown(row.parameters.get("simconfig")) else "galaxy_title"
+            if not matches and not model and row.parameters.get("akb"):
                 matches = battery_matched_phone(row, nearby)
                 derived = "battery_match"
             xml = review.prices.get(number) if review else None
