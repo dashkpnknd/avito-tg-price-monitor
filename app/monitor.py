@@ -1062,6 +1062,11 @@ def matching_client_products(row: AutoloadRow, products: Sequence[Product]) -> L
             ))
         if len({without_sim(product) for product in unknown_sim}) == 1:
             priced = [product for product in unknown_sim if product.price is not None]
+            by_sim = defaultdict(set)
+            for product in priced:
+                by_sim[canonical_sim(product.parameters.get("simconfig"))].add(product.price)
+            if any(len(prices) > 1 for prices in by_sim.values()):
+                return []
             if priced:
                 return [min(priced, key=lambda product: product.price)]
     return one_price_for_same_sku(unknown_sim)
@@ -1308,12 +1313,17 @@ def issue_title(issue: Issue) -> str:
         return (row.get(name, "").strip() or issue.product.parameters.get(name, "").strip())
 
     model = field("model")
+    if issue.autoload:
+        from .variants import network_model
+        model = network_model(issue.autoload) or model
     vendor = field("vendor")
     details = [field(name) for name in ("simconfig", "color", "memorysize", "ramsize")]
     if details[0] and is_unknown(details[0]):
         details[0] = "SIM не указана"
     title = issue.product.title or row.get("title", "") or (issue.avito.title if issue.avito else "")
-    if model and not is_unknown(model) and (any(details) or not title):
+    if issue.match_category == "notebook_title":
+        title = row.get("title", "") or title
+    elif model and not is_unknown(model) and (any(details) or not title):
         if normalized(model).startswith(normalized(vendor)):
             vendor = ""
         title = " ".join(part for part in [vendor, model, *details] if part)
@@ -1337,9 +1347,10 @@ def issue_example(issue: Issue) -> str:
         client = "не проверена"
     if issue.match_category == "ambiguous_price":
         client = "разные цены в прайсе"
-    labels = {"unknown_sim": "проверить SIM", "equivalent": "эквивалент"}
+    labels = {"unknown_sim": "проверить SIM", "equivalent": "эквивалент",
+              "notebook_title": "память из названия", "network_title": "сеть из названия"}
     note = labels.get(issue.match_category, "")
-    if identity and issue.match_category != "unmatched":
+    if identity and issue.match_category not in ("unmatched", "ambiguous_price"):
         note = " · ".join(filter(None, [note, "%s %s" % (issue.product.source_name[:45], issue.product.row)]))
     lines.append("👤 Клиент: <b>%s</b>%s" % (html.escape(client), " · " + html.escape(note) if note else ""))
     lines.append("📥 Автозагрузка: <b>%s</b>" % format_price(row.price if row else None))
@@ -1597,7 +1608,7 @@ class Monitor:
         if not client or not autoload:
             raise MonitorError("Empty client or autoload workbook")
         active, self.verification = read_listings(self.config, autoload)
-        issues = self._find_issues(client, self.verification.rows, active)
+        issues = self._find_issues(client, self.verification.rows, active, source_rows=autoload)
         stats = self.verification.stats
         logging.info("Price coverage: project=%s xml=%s last_import=%s counts=%s",
                      self.config.project_name, self.verification.xml_status,
@@ -1612,7 +1623,9 @@ class Monitor:
                           len(active), len(issues), alerts, resolved)
 
     def _find_issues(self, products: Sequence[Product], rows: Sequence[AutoloadRow],
-                     active: Dict[str, AvitoItem]) -> List[Issue]:
+                     active: Dict[str, AvitoItem], source_rows=None) -> List[Issue]:
+        from .price_evidence import Evidence, specs
+        from .variants import network_model
         by_number = defaultdict(list)
         for row in rows:
             if row.ad_id in active and is_used_item(row):
@@ -1625,6 +1638,7 @@ class Monitor:
                                        ensure_ascii=False, separators=(",", ":")))
         issues = []
         candidates = product_index(products)
+        evidence = Evidence(rows if source_rows is None else source_rows, products, candidates, self.shifted)
         if review:
             for number, old in review.retained.items():
                 matches = matching_client_products(old, candidates(old))
@@ -1646,12 +1660,26 @@ class Monitor:
             row = group[0]
             nearby = candidates(row)
             matches = matching_client_products(row, nearby)
+            derived = ""
+            model = network_model(row)
+            if model:
+                variant = replace(row, parameters=dict(row.parameters, model=model))
+                specific = [p for p in candidates(variant)
+                            if canonical_model(p.parameters.get("model")) == canonical_model(model)]
+                if specific:
+                    matches = [p for p in specific if semantic_product_matches(p, variant)]
+                    derived = "network_title"
+            if not matches and row.title.lower().startswith("macbook "):
+                matches = evidence.notebook_matches(row, nearby)
+                derived = "notebook_title"
             xml = review.prices.get(number) if review else None
             if matches:
                 product = matches[0]
                 if len({p.price for p in matches}) > 1:
                     category = "ambiguous_price"
                     product = replace(product, price=None)
+                elif derived:
+                    category = derived
                 elif product_matches(product, row):
                     category = "exact"
                 elif semantic_product_matches(product, row):
@@ -1677,14 +1705,21 @@ class Monitor:
                     review.client_gaps[number] = {
                         "reason": reason, "sheet": row.source_name, "row": row.row,
                         "id": row.parameters.get("id"), "title": item.title[:200],
+                        "feed_title": row.title[:200], "feed_price": row.price,
+                        "specs": specs(row.parameters),
                         "client_rows": [[p.source_name, p.row] for p in matches],
                         "source_reasons": sorted({p.missing_price_reason for p in matches if p.missing_price_reason}),
                     }
-                    if reason == "unmatched":
-                        from .price_evidence import client_gap
-                        details = client_gap(row, nearby, self.shifted)
+                    if reason in ("unmatched", "ambiguous_price"):
+                        details = (evidence.missing(row, nearby) if reason == "unmatched"
+                                   else evidence.conflict(row, matches))
                         review.client_gaps[number].update(details)
                         review.stats[details["detail"]] += 1
+                        amount = evidence.reference_price(row, details)
+                        if amount is not None and row.price is not None:
+                            review.client_gaps[number]["reference_delta"] = amount - row.price
+                            review.stats["reference_checked"] += 1
+                            review.stats["reference_difference"] += int(amount != row.price)
                 if xml != item.price and xml is not None:
                     review.stats["xml_gap"] += 1
             reasons = []
@@ -1785,7 +1820,8 @@ class Monitor:
                 identity = json.dumps([
                     review.account if review else "", p["id"],
                     [normalized(p.get(k, "")) for k in ("vendor", "model", "memorysize", "color", "simconfig", "ramsize")],
-                    normalized(p.get("title", "")) if not p.get("model") else "",
+                    normalized(p.get("title", "")) if (not p.get("model") or issue.match_category in
+                                                     {"network_title", "notebook_title"}) else "",
                 ], ensure_ascii=False)
             migrated_conflict = review and number in review.corrected and entry and not entry.get("identity")
             if not entry or migrated_conflict or (identity and entry.get("identity") not in (None, identity)):

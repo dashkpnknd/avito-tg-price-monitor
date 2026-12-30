@@ -55,6 +55,7 @@ class AdminBot:
         return {"inline_keyboard": [
             [{"text": "➕ Добавить проект", "callback_data": "add"}],
             [{"text": "📋 Подключённые проекты", "callback_data": "list"}],
+            [{"text": "🔎 Без цены клиента", "callback_data": "gaps"}],
             [{"text": "🔄 Восстановить отчёты", "callback_data": "replay_confirm"}],
         ]}
 
@@ -111,7 +112,11 @@ class AdminBot:
             return
         user_id, chat_id = str(sender.get("id")), str(chat.get("id"))
         action = str(callback.get("data", ""))
-        if action == "add":
+        if action == "gaps" or action.startswith("gaps:"):
+            from .gaps import page
+            text, keyboard = page(all_project_configs(self.config), action)
+            self._send(chat_id, text, keyboard)
+        elif action == "add":
             sessions[user_id] = {"step": "name", "data": {}}
             self._prompt(chat_id, sessions[user_id])
         elif action == "list":
